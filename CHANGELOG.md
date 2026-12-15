@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/JimmyWang0417/defense-grouping-system/compare/defense-grouping-system-v0.3.0...defense-grouping-system-v0.4.0) (2026-12-15)
+
+
+### Features
+
+* 支持教师调时审批、网页编辑和 Excel 回传 ([#7](https://github.com/JimmyWang0417/defense-grouping-system/issues/7)) ([17ba60e](https://github.com/JimmyWang0417/defense-grouping-system/commit/17ba60ecdff3bfe68171af0d55624f2f32d5971d))
+
 ## [0.3.0](https://github.com/JimmyWang0417/defense-grouping-system/compare/defense-grouping-system-v0.2.0...defense-grouping-system-v0.3.0) (2026-09-19)
 
 
