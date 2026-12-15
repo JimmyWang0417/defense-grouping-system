@@ -3,10 +3,9 @@ import hashlib
 import re
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time
 from pathlib import Path
-from typing import Any, Protocol, cast
-from uuid import UUID
+from typing import Any, Literal, Protocol, cast
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete, select
@@ -16,6 +15,7 @@ from defense_grouping.api.errors import APIError
 from defense_grouping.db.session import Database
 from defense_grouping.db.types import PersonType
 from defense_grouping.governance.audit import write_audit
+from defense_grouping.imports_exports.course_times import CourseCalendar, CourseTimeError
 from defense_grouping.imports_exports.schemas import (
     ImportIssue,
     ImportKind,
@@ -29,6 +29,7 @@ from defense_grouping.imports_exports.templates import (
     ParseResult,
     parse_workbook,
 )
+from defense_grouping.master_data.activity_resources import require_editable_slot
 from defense_grouping.master_data.service import interval_fingerprint, validate_directions
 from defense_grouping.models.availability import (
     CourseOccupancy,
@@ -39,7 +40,6 @@ from defense_grouping.models.availability import (
 from defense_grouping.models.defense import DefenseActivity, DefenseSlot
 from defense_grouping.models.governance import ImportBatch, ImportStatus
 from defense_grouping.models.master import (
-    AcademicTerm,
     Department,
     Direction,
     Major,
@@ -48,24 +48,11 @@ from defense_grouping.models.master import (
     Teacher,
     TeacherDirection,
 )
+from defense_grouping.scheduling.reschedule import lock_activity
 
 IMPORT_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="excel-import")
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 TITLE_RANKS = {"教授": 5, "副教授": 4, "讲师": 3, "助教": 2}
-SECTION_TIMES: dict[int, tuple[time, time]] = {
-    1: (time(8, 0), time(8, 45)),
-    2: (time(8, 55), time(9, 40)),
-    3: (time(10, 0), time(10, 45)),
-    4: (time(10, 55), time(11, 40)),
-    5: (time(14, 0), time(14, 45)),
-    6: (time(14, 55), time(15, 40)),
-    7: (time(16, 0), time(16, 45)),
-    8: (time(16, 55), time(17, 40)),
-    9: (time(19, 0), time(19, 45)),
-    10: (time(19, 55), time(20, 40)),
-    11: (time(20, 50), time(21, 35)),
-    12: (time(21, 45), time(22, 30)),
-}
 
 
 def file_sha256(path: Path) -> str:
@@ -138,7 +125,7 @@ def required_fields(row: ParsedRow, fields: Sequence[str]) -> list[ImportIssue]:
 
 async def resolve_direction_ids(
     session: AsyncSession,
-    department_id: UUID,
+    department_id: int,
     names: list[str],
 ) -> tuple[list[str], list[str]]:
     if not names:
@@ -160,17 +147,17 @@ async def resolve_person(
     session: AsyncSession,
     person_type: PersonType,
     number: str,
-    department_id: UUID,
-) -> UUID | None:
+    department_id: int,
+) -> int | None:
     if person_type is PersonType.TEACHER:
-        teacher_id: UUID | None = await session.scalar(
+        teacher_id: int | None = await session.scalar(
             select(Teacher.id).where(
                 Teacher.employee_number == number,
                 Teacher.department_id == department_id,
             )
         )
         return teacher_id
-    student_id: UUID | None = await session.scalar(
+    student_id: int | None = await session.scalar(
         select(Student.id).where(
             Student.student_number == number,
             Student.department_id == department_id,
@@ -179,15 +166,86 @@ async def resolve_person(
     return student_id
 
 
+type RowAction = Literal["creates", "updates", "unchanged"]
+type RowValidation = tuple[dict[str, Any] | None, list[ImportIssue], RowAction | None]
+
+
+async def _person_unchanged(
+    session: AsyncSession, person: Student | Teacher, command: dict[str, Any]
+) -> bool:
+    if (
+        not person.is_active
+        or person.department_id != int(command["department_id"])
+        or person.name != command["name"]
+    ):
+        return False
+    if isinstance(person, Student):
+        if (
+            person.major_id != int(command["major_id"])
+            or person.advisor_id != int(command["advisor_id"])
+            or person.grade != command["grade"]
+        ):
+            return False
+        directions = select(StudentDirection.direction_id).where(
+            StudentDirection.student_id == person.id
+        )
+    else:
+        if (
+            person.title != command["title"]
+            or person.title_rank != command["title_rank"]
+            or person.workload_limit != command["workload_limit"]
+        ):
+            return False
+        directions = select(TeacherDirection.direction_id).where(
+            TeacherDirection.teacher_id == person.id
+        )
+    # Direction order and the workbook's choice of separator are not data changes.
+    return set(await session.scalars(directions)) == {
+        int(item) for item in command["direction_ids"]
+    }
+
+
+def _slot_unchanged(slot: DefenseSlot, max_groups: int) -> bool:
+    return not slot.is_custom and slot.max_groups == max_groups
+
+
+def _room_interval(text: str) -> tuple[date, time, time]:
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}-\d{2}:\d{2}", text) is None:
+        raise ValueError("invalid room interval")
+    day, times = text.split(" ")
+    start, end = map(time.fromisoformat, times.split("-"))
+    if start >= end:
+        raise ValueError("invalid room interval")
+    return date.fromisoformat(day), start, end
+
+
+async def _missing_room_interval(
+    session: AsyncSession, room_id: int, availability: str
+) -> tuple[date, time, time] | None:
+    # A blank cell leaves the room's existing availability intact.
+    if not availability:
+        return None
+    day, start, end = _room_interval(availability)
+    existing = await session.scalar(
+        select(RoomAvailability.id).where(
+            RoomAvailability.room_id == room_id,
+            RoomAvailability.available_date == day,
+            RoomAvailability.start_time == start,
+            RoomAvailability.end_time == end,
+        )
+    )
+    return (day, start, end) if existing is None else None
+
+
 async def validate_student_row(
     session: AsyncSession,
     batch: ImportBatch,
     department: Department,
     row: ParsedRow,
-) -> tuple[dict[str, Any] | None, list[ImportIssue], bool]:
+) -> RowValidation:
     issues = required_fields(row, ("学号", "姓名", "院系", "专业", "年级", "导师工号"))
     if issues:
-        return None, issues, False
+        return None, issues, None
     if str(row.values["院系"]).strip() != department.name:
         issues.append(issue(row, "院系", "department_mismatch", "院系与当前导入范围不一致"))
     major = await session.scalar(
@@ -216,22 +274,22 @@ async def validate_student_row(
             issue(row, "专业方向", "direction_not_found", f"专业方向不存在：{'、'.join(missing)}")
         )
     if issues or major is None or advisor is None:
-        return None, issues, False
+        return None, issues, None
     number = str(row.values["学号"]).strip()
-    existing = await session.scalar(select(Student.id).where(Student.student_number == number))
-    return (
-        {
-            "student_number": number,
-            "name": str(row.values["姓名"]).strip(),
-            "department_id": str(batch.department_id),
-            "major_id": str(major.id),
-            "grade": str(row.values["年级"]).strip(),
-            "direction_ids": direction_ids,
-            "advisor_id": str(advisor.id),
-        },
-        [],
-        existing is not None,
-    )
+    existing = await session.scalar(select(Student).where(Student.student_number == number))
+    command = {
+        "student_number": number,
+        "name": str(row.values["姓名"]).strip(),
+        "department_id": str(batch.department_id),
+        "major_id": str(major.id),
+        "grade": str(row.values["年级"]).strip(),
+        "direction_ids": direction_ids,
+        "advisor_id": str(advisor.id),
+    }
+    if existing is None:
+        return command, [], "creates"
+    unchanged = await _person_unchanged(session, existing, command)
+    return command, [], "unchanged" if unchanged else "updates"
 
 
 async def validate_teacher_row(
@@ -239,10 +297,10 @@ async def validate_teacher_row(
     batch: ImportBatch,
     department: Department,
     row: ParsedRow,
-) -> tuple[dict[str, Any] | None, list[ImportIssue], bool]:
+) -> RowValidation:
     issues = required_fields(row, ("工号", "姓名", "院系", "职称", "工作量上限"))
     if issues:
-        return None, issues, False
+        return None, issues, None
     if str(row.values["院系"]).strip() != department.name:
         issues.append(issue(row, "院系", "department_mismatch", "院系与当前导入范围不一致"))
     direction_ids, missing = await resolve_direction_ids(
@@ -262,90 +320,53 @@ async def validate_teacher_row(
         issues.append(issue(row, "工作量上限", "invalid_integer", "工作量上限必须为正整数"))
         workload_limit = 1
     if issues:
-        return None, issues, False
+        return None, issues, None
     number = str(row.values["工号"]).strip()
-    existing = await session.scalar(select(Teacher.id).where(Teacher.employee_number == number))
+    existing = await session.scalar(select(Teacher).where(Teacher.employee_number == number))
     title = str(row.values["职称"]).strip()
-    return (
-        {
-            "employee_number": number,
-            "name": str(row.values["姓名"]).strip(),
-            "department_id": str(batch.department_id),
-            "title": title,
-            "title_rank": TITLE_RANKS.get(title, 1),
-            "direction_ids": direction_ids,
-            "workload_limit": workload_limit,
-        },
-        [],
-        existing is not None,
-    )
-
-
-async def course_interval(
-    session: AsyncSession,
-    batch: ImportBatch,
-    row: ParsedRow,
-) -> tuple[datetime, datetime]:
-    start_section = int(row.values["开始节次"])
-    end_section = int(row.values["结束节次"])
-    if (
-        start_section not in SECTION_TIMES
-        or end_section not in SECTION_TIMES
-        or end_section < start_section
-    ):
-        raise ValueError("invalid section interval")
-    raw_date = row.values["日期或教学周"]
-    try:
-        target_date = parse_date_value(raw_date)
-    except (TypeError, ValueError):
-        match = re.fullmatch(r"(.+)-第(\d+)周", str(raw_date).strip())
-        if match is None:
-            raise ValueError("invalid date or teaching week") from None
-        term = await session.scalar(
-            select(AcademicTerm).where(
-                AcademicTerm.department_id == batch.department_id,
-                AcademicTerm.code == match.group(1),
-            )
-        )
-        if term is None:
-            raise ValueError("academic term not found")
-        weekday = int(row.values["星期"])
-        if weekday < 1 or weekday > 7:
-            raise ValueError("invalid weekday")
-        target_date = term.start_date + timedelta(weeks=int(match.group(2)) - 1, days=weekday - 1)
-    start = datetime.combine(target_date, SECTION_TIMES[start_section][0], SHANGHAI).astimezone(UTC)
-    end = datetime.combine(target_date, SECTION_TIMES[end_section][1], SHANGHAI).astimezone(UTC)
-    return start, end
+    command = {
+        "employee_number": number,
+        "name": str(row.values["姓名"]).strip(),
+        "department_id": str(batch.department_id),
+        "title": title,
+        "title_rank": TITLE_RANKS.get(title, 1),
+        "direction_ids": direction_ids,
+        "workload_limit": workload_limit,
+    }
+    if existing is None:
+        return command, [], "creates"
+    unchanged = await _person_unchanged(session, existing, command)
+    return command, [], "unchanged" if unchanged else "updates"
 
 
 async def validate_course_row(
     session: AsyncSession,
     batch: ImportBatch,
     row: ParsedRow,
-) -> tuple[dict[str, Any] | None, list[ImportIssue], bool]:
+    calendar: CourseCalendar,
+) -> RowValidation:
     issues = required_fields(row, ("人员编号", "人员类型", "日期或教学周", "开始节次", "结束节次"))
     if issues:
-        return None, issues, False
+        return None, issues, None
     person_type = parse_person_type(row.values["人员类型"])
     if person_type is None:
         return (
             None,
             [issue(row, "人员类型", "invalid_person_type", "人员类型必须为教师或学生")],
-            False,
+            None,
         )
     number = str(row.values["人员编号"]).strip()
     person_id = await resolve_person(session, person_type, number, batch.department_id)
     if person_id is None:
         issues.append(issue(row, "人员编号", "person_not_found", "人员编号不存在"))
     try:
-        starts_at, ends_at = await course_interval(session, batch, row)
-    except (TypeError, ValueError):
-        issues.append(
-            issue(row, "日期或教学周", "invalid_course_interval", "课程日期、教学周或节次无效")
-        )
-        starts_at = ends_at = datetime.now(UTC)
+        interval = calendar.resolve(row.values)
+    except CourseTimeError as exc:
+        issues.append(issue(row, exc.field, "invalid_course_interval", str(exc)))
+        return None, issues, None
+    starts_at, ends_at = interval.start, interval.end
     if issues:
-        return None, issues, False
+        return None, issues, None
     fingerprint = interval_fingerprint(person_type, person_id, starts_at, ends_at)
     existing = await session.scalar(
         select(CourseOccupancy.id).where(
@@ -358,29 +379,48 @@ async def validate_course_row(
             "department_id": str(batch.department_id),
             "person_type": person_type.value,
             "person_id": str(person_id),
+            **interval.metadata(),
             "starts_at": starts_at.isoformat(),
             "ends_at": ends_at.isoformat(),
             "source_fingerprint": fingerprint,
         },
         [],
-        existing is not None,
+        "unchanged" if existing is not None else "creates",
     )
+
+
+async def _leave_exists(session: AsyncSession, department_id: int, command: dict[str, Any]) -> bool:
+    # Manual entries use the interval alone as their key. Excel also includes the reason.
+    manual_key = interval_fingerprint(
+        PersonType(command["person_type"]),
+        int(command["person_id"]),
+        datetime.fromisoformat(command["starts_at"]),
+        datetime.fromisoformat(command["ends_at"]),
+    )
+    existing = await session.scalar(
+        select(LeaveRecord.id).where(
+            LeaveRecord.department_id == department_id,
+            LeaveRecord.source_fingerprint.in_((command["source_fingerprint"], manual_key)),
+            LeaveRecord.reason == command["reason"],
+        )
+    )
+    return existing is not None
 
 
 async def validate_leave_row(
     session: AsyncSession,
     batch: ImportBatch,
     row: ParsedRow,
-) -> tuple[dict[str, Any] | None, list[ImportIssue], bool]:
+) -> RowValidation:
     issues = required_fields(row, ("人员编号", "人员类型", "开始时间", "结束时间", "原因"))
     if issues:
-        return None, issues, False
+        return None, issues, None
     person_type = parse_person_type(row.values["人员类型"])
     if person_type is None:
         return (
             None,
             [issue(row, "人员类型", "invalid_person_type", "人员类型必须为教师或学生")],
-            False,
+            None,
         )
     number = str(row.values["人员编号"]).strip()
     person_id = await resolve_person(session, person_type, number, batch.department_id)
@@ -395,39 +435,51 @@ async def validate_leave_row(
         issues.append(issue(row, "结束时间", "invalid_interval", "结束时间必须晚于开始时间"))
         starts_at = ends_at = datetime.now(UTC)
     if issues:
-        return None, issues, False
-    fingerprint = interval_fingerprint(
-        person_type, person_id, starts_at, ends_at, row.values["原因"]
-    )
-    existing = await session.scalar(
-        select(LeaveRecord.id).where(
-            LeaveRecord.department_id == batch.department_id,
-            LeaveRecord.source_fingerprint == fingerprint,
+        return None, issues, None
+    reason = str(row.values["原因"]).strip()
+    command = {
+        "department_id": str(batch.department_id),
+        "person_type": person_type.value,
+        "person_id": str(person_id),
+        "starts_at": starts_at.isoformat(),
+        "ends_at": ends_at.isoformat(),
+        "reason": reason,
+        "source_fingerprint": interval_fingerprint(
+            person_type, person_id, starts_at, ends_at, reason
+        ),
+    }
+    existing = await _leave_exists(session, batch.department_id, command)
+    return command, [], "unchanged" if existing else "creates"
+
+
+async def _check_standard_slot(
+    session: AsyncSession, activity_id: int, day: date, start: time, end: time
+) -> None:
+    overlap = await session.scalar(
+        select(DefenseSlot.id)
+        .where(
+            DefenseSlot.activity_id == activity_id,
+            DefenseSlot.slot_date == day,
+            DefenseSlot.is_custom.is_(False),
+            DefenseSlot.start_time < end,
+            DefenseSlot.end_time > start,
         )
+        .limit(1)
     )
-    return (
-        {
-            "department_id": str(batch.department_id),
-            "person_type": person_type.value,
-            "person_id": str(person_id),
-            "starts_at": starts_at.isoformat(),
-            "ends_at": ends_at.isoformat(),
-            "reason": str(row.values["原因"]).strip(),
-            "source_fingerprint": fingerprint,
-        },
-        [],
-        existing is not None,
-    )
+    if overlap is not None:
+        raise APIError(
+            status_code=409, code="slot_overlap", message="与已有标准时段重叠，请重新核对起止时间。"
+        )
 
 
 async def validate_slot_row(
     session: AsyncSession,
     batch: ImportBatch,
     row: ParsedRow,
-) -> tuple[dict[str, Any] | None, list[ImportIssue], bool]:
+) -> RowValidation:
     issues = required_fields(row, ("活动", "日期", "开始时间", "结束时间", "最大组数"))
     if issues:
-        return None, issues, False
+        return None, issues, None
     activity = await session.scalar(
         select(DefenseActivity).where(
             DefenseActivity.department_id == batch.department_id,
@@ -441,21 +493,34 @@ async def validate_slot_row(
         start_time = parse_time_value(row.values["开始时间"])
         end_time = parse_time_value(row.values["结束时间"])
         max_groups = int(row.values["最大组数"])
-        if end_time <= start_time or max_groups < 1:
+        if end_time <= start_time or not 1 <= max_groups <= 200:
             raise ValueError
     except (TypeError, ValueError):
         issues.append(issue(row, "开始时间", "invalid_slot", "日期、时间或最大组数无效"))
         slot_date, start_time, end_time, max_groups = datetime.now(UTC).date(), time(), time(), 1
     if issues or activity is None:
-        return None, issues, False
+        return None, issues, None
     existing = await session.scalar(
-        select(DefenseSlot.id).where(
+        select(DefenseSlot).where(
             DefenseSlot.activity_id == activity.id,
             DefenseSlot.slot_date == slot_date,
             DefenseSlot.start_time == start_time,
             DefenseSlot.end_time == end_time,
         )
     )
+    action: RowAction = "creates"
+    if existing is None or existing.is_custom:
+        try:
+            await _check_standard_slot(session, activity.id, slot_date, start_time, end_time)
+        except APIError as error:
+            return None, [issue(row, "开始时间", error.code, error.message)], None
+    if existing is not None:
+        action = "unchanged" if _slot_unchanged(existing, max_groups) else "updates"
+        if action == "updates":
+            try:
+                await require_editable_slot(session, existing)
+            except APIError as error:
+                return None, [issue(row, "开始时间", error.code, error.message)], None
     return (
         {
             "activity_id": str(activity.id),
@@ -465,7 +530,7 @@ async def validate_slot_row(
             "max_groups": max_groups,
         },
         [],
-        existing is not None,
+        action,
     )
 
 
@@ -473,7 +538,7 @@ async def validate_room_row(
     session: AsyncSession,
     batch: ImportBatch,
     row: ParsedRow,
-) -> tuple[dict[str, Any] | None, list[ImportIssue], bool]:
+) -> RowValidation:
     issues = required_fields(row, ("校区", "楼宇", "教室", "容量"))
     try:
         capacity = int(row.values["容量"])
@@ -483,21 +548,35 @@ async def validate_room_row(
         issues.append(issue(row, "容量", "invalid_capacity", "容量必须为正整数"))
         capacity = 1
     availability = str(row.values.get("可用日期时段") or "").strip()
-    if (
-        availability
-        and re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}-\d{2}:\d{2}", availability) is None
-    ):
-        issues.append(
-            issue(row, "可用日期时段", "invalid_room_interval", "格式应为 YYYY-MM-DD HH:MM-HH:MM")
-        )
+    if availability:
+        try:
+            _room_interval(availability)
+        except ValueError:
+            issues.append(
+                issue(
+                    row,
+                    "可用日期时段",
+                    "invalid_room_interval",
+                    "请填写有效日期及起止时间，格式为 YYYY-MM-DD HH:MM-HH:MM",
+                )
+            )
     if issues:
-        return None, issues, False
+        return None, issues, None
     campus = str(row.values["校区"]).strip()
     building = str(row.values["楼宇"]).strip()
     name = str(row.values["教室"]).strip()
     existing = await session.scalar(
-        select(Room.id).where(Room.campus == campus, Room.building == building, Room.name == name)
+        select(Room).where(Room.campus == campus, Room.building == building, Room.name == name)
     )
+    action: RowAction = "creates"
+    if existing is not None:
+        action = "updates"
+        if (
+            existing.department_id == batch.department_id
+            and existing.capacity == capacity
+            and await _missing_room_interval(session, existing.id, availability) is None
+        ):
+            action = "unchanged"
     return (
         {
             "department_id": str(batch.department_id),
@@ -508,7 +587,7 @@ async def validate_room_row(
             "availability": availability,
         },
         [],
-        existing is not None,
+        action,
     )
 
 
@@ -521,6 +600,10 @@ async def validate_parsed(
     department = await session.get(Department, batch.department_id)
     if department is None:
         raise ValueError("department no longer exists")
+    if parsed.editing and not parsed.structural_errors:
+        from defense_grouping.imports_exports.record_edits import preview_edits
+
+        return await preview_edits(session, batch, department, parsed.rows)
     issues = [
         ImportIssue(
             sheet=TEMPLATES[kind].sheet_name,
@@ -534,44 +617,66 @@ async def validate_parsed(
     ]
     commands: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
-    creates = updates = 0
-    for row in parsed.rows:
+    windows: dict[tuple[str, str], list[tuple[str, str, int]]] = {}
+    counts = {"creates": 0, "updates": 0, "unchanged": 0}
+    calendar = (
+        await CourseCalendar.load(session, batch.department_id)
+        if kind is ImportKind.COURSE
+        else None
+    )
+    for row in () if parsed.editing else parsed.rows:
         if kind is ImportKind.STUDENT:
-            command, row_issues, existing = await validate_student_row(
+            command, row_issues, action = await validate_student_row(
                 session, batch, department, row
             )
         elif kind is ImportKind.TEACHER:
-            command, row_issues, existing = await validate_teacher_row(
+            command, row_issues, action = await validate_teacher_row(
                 session, batch, department, row
             )
         elif kind is ImportKind.COURSE:
-            command, row_issues, existing = await validate_course_row(session, batch, row)
+            assert calendar is not None
+            command, row_issues, action = await validate_course_row(session, batch, row, calendar)
         elif kind is ImportKind.LEAVE:
-            command, row_issues, existing = await validate_leave_row(session, batch, row)
+            command, row_issues, action = await validate_leave_row(session, batch, row)
         elif kind is ImportKind.SLOT:
-            command, row_issues, existing = await validate_slot_row(session, batch, row)
+            command, row_issues, action = await validate_slot_row(session, batch, row)
         else:
-            command, row_issues, existing = await validate_room_row(session, batch, row)
+            command, row_issues, action = await validate_room_row(session, batch, row)
         issues.extend(row_issues)
-        if command is None:
+        if command is None or action is None:
             continue
         business_key = json_key(kind, command)
         if business_key in seen_keys:
             issues.append(issue(row, first_key_field(kind), "duplicate_row", "文件内业务键重复"))
             continue
         seen_keys.add(business_key)
+        if kind == ImportKind.SLOT:
+            windows.setdefault((command["activity_id"], command["date"]), []).append(
+                (command["start_time"], command["end_time"], row.row)
+            )
         commands.append(command)
-        if existing:
-            updates += 1
-        else:
-            creates += 1
+        counts[action] += 1
+    for ranges in windows.values():
+        last_end, last_row = "", 0
+        for start, end, row_number in sorted(ranges):
+            if start < last_end:
+                issues.append(
+                    ImportIssue(
+                        sheet=TEMPLATES[kind].sheet_name,
+                        row=row_number,
+                        field="开始时间",
+                        severity=Severity.ERROR,
+                        code="slot_overlap",
+                        message=f"与本表第 {last_row} 行时段重叠，请错开时间。",
+                    )
+                )
+            if end > last_end:
+                last_end, last_row = end, row_number
     return {
         "progress": 100,
         "issues": [item.model_dump(mode="json") for item in issues],
         "commands": commands,
-        "creates": creates,
-        "updates": updates,
-        "unchanged": 0,
+        **counts,
     }
 
 
@@ -598,7 +703,7 @@ def first_key_field(kind: ImportKind) -> str:
     }[kind]
 
 
-async def run_preflight(database: Database, batch_id: UUID) -> None:
+async def run_preflight(database: Database, batch_id: int) -> None:
     async with database.session() as session:
         batch = await session.get(ImportBatch, batch_id)
         if batch is None:
@@ -660,6 +765,7 @@ def preview_from_batch(batch: ImportBatch) -> ImportPreview:
         creates=batch.create_count,
         updates=batch.update_count,
         unchanged=batch.unchanged_count,
+        changes=cast(list[str], preview.get("changes", [])),
         issues=[
             ImportIssue.model_validate(item)
             for item in cast(list[dict[str, Any]], preview.get("issues", []))
@@ -683,6 +789,12 @@ class DefaultImportWriter:
         batch: ImportBatch,
         commands: list[dict[str, Any]],
     ) -> tuple[int, int, int]:
+        if (commands and "edit_row" in commands[0]) or (
+            not commands and batch.preview.get("editing")
+        ):
+            from defense_grouping.imports_exports.record_edits import confirm_edits
+
+            return await confirm_edits(session, batch, commands)
         handler = {
             ImportKind.STUDENT: self._students,
             ImportKind.TEACHER: self._teachers,
@@ -696,11 +808,11 @@ class DefaultImportWriter:
     async def _students(
         self, session: AsyncSession, batch: ImportBatch, commands: list[dict[str, Any]]
     ) -> tuple[int, int, int]:
-        creates = updates = 0
+        creates = updates = unchanged = 0
         for command in commands:
-            major = await session.get(Major, UUID(command["major_id"]))
-            advisor = await session.get(Teacher, UUID(command["advisor_id"]))
-            direction_ids = {UUID(item) for item in command["direction_ids"]}
+            major = await session.get(Major, int(command["major_id"]))
+            advisor = await session.get(Teacher, int(command["advisor_id"]))
+            direction_ids = {int(item) for item in command["direction_ids"]}
             if (
                 major is None
                 or major.department_id != batch.department_id
@@ -728,6 +840,9 @@ class DefaultImportWriter:
             else:
                 if student.department_id != batch.department_id:
                     raise ValueError("student belongs to another department")
+                if await _person_unchanged(session, student, command):
+                    unchanged += 1
+                    continue
                 student.name = command["name"]
                 student.major_id = major.id
                 student.advisor_id = advisor.id
@@ -744,14 +859,14 @@ class DefaultImportWriter:
                     for direction_id in direction_ids
                 ]
             )
-        return creates, updates, 0
+        return creates, updates, unchanged
 
     async def _teachers(
         self, session: AsyncSession, batch: ImportBatch, commands: list[dict[str, Any]]
     ) -> tuple[int, int, int]:
-        creates = updates = 0
+        creates = updates = unchanged = 0
         for command in commands:
-            direction_ids = {UUID(item) for item in command["direction_ids"]}
+            direction_ids = {int(item) for item in command["direction_ids"]}
             await validate_directions(session, batch.department_id, direction_ids)
             teacher = await session.scalar(
                 select(Teacher).where(Teacher.employee_number == command["employee_number"])
@@ -772,6 +887,9 @@ class DefaultImportWriter:
             else:
                 if teacher.department_id != batch.department_id:
                     raise ValueError("teacher belongs to another department")
+                if await _person_unchanged(session, teacher, command):
+                    unchanged += 1
+                    continue
                 teacher.name = command["name"]
                 teacher.title = command["title"]
                 teacher.title_rank = command["title_rank"]
@@ -788,13 +906,21 @@ class DefaultImportWriter:
                     for direction_id in direction_ids
                 ]
             )
-        return creates, updates, 0
+        return creates, updates, unchanged
 
     async def _courses(
         self, session: AsyncSession, batch: ImportBatch, commands: list[dict[str, Any]]
     ) -> tuple[int, int, int]:
         creates = unchanged = 0
+        calendar = await CourseCalendar.load(session, batch.department_id)
         for command in commands:
+            # A new, moved or edited term can change the time without changing row counts.
+            if not calendar.matches_preview(command):
+                raise APIError(
+                    status_code=409,
+                    code="import_preview_changed",
+                    message="学期或节次表已变化，请重新预检课程占用。",
+                )
             existing = await session.scalar(
                 select(CourseOccupancy.id).where(
                     CourseOccupancy.department_id == batch.department_id,
@@ -808,7 +934,12 @@ class DefaultImportWriter:
                 CourseOccupancy(
                     department_id=batch.department_id,
                     person_type=PersonType(command["person_type"]),
-                    person_id=UUID(command["person_id"]),
+                    person_id=int(command["person_id"]),
+                    academic_term_id=command["academic_term_id"],
+                    teaching_week=command["teaching_week"],
+                    weekday=command["weekday"],
+                    start_section=command["start_section"],
+                    end_section=command["end_section"],
                     starts_at=datetime.fromisoformat(command["starts_at"]),
                     ends_at=datetime.fromisoformat(command["ends_at"]),
                     source_fingerprint=command["source_fingerprint"],
@@ -822,20 +953,14 @@ class DefaultImportWriter:
     ) -> tuple[int, int, int]:
         creates = unchanged = 0
         for command in commands:
-            existing = await session.scalar(
-                select(LeaveRecord.id).where(
-                    LeaveRecord.department_id == batch.department_id,
-                    LeaveRecord.source_fingerprint == command["source_fingerprint"],
-                )
-            )
-            if existing is not None:
+            if await _leave_exists(session, batch.department_id, command):
                 unchanged += 1
                 continue
             session.add(
                 LeaveRecord(
                     department_id=batch.department_id,
                     person_type=PersonType(command["person_type"]),
-                    person_id=UUID(command["person_id"]),
+                    person_id=int(command["person_id"]),
                     starts_at=datetime.fromisoformat(command["starts_at"]),
                     ends_at=datetime.fromisoformat(command["ends_at"]),
                     reason=command["reason"],
@@ -849,9 +974,10 @@ class DefaultImportWriter:
         self, session: AsyncSession, batch: ImportBatch, commands: list[dict[str, Any]]
     ) -> tuple[int, int, int]:
         del batch
-        creates = updates = 0
+        creates = updates = unchanged = 0
         for command in commands:
-            activity_id = UUID(command["activity_id"])
+            activity_id = int(command["activity_id"])
+            await lock_activity(session, activity_id)
             slot_date = date.fromisoformat(command["date"])
             start_time = time.fromisoformat(command["start_time"])
             end_time = time.fromisoformat(command["end_time"])
@@ -863,6 +989,8 @@ class DefaultImportWriter:
                     DefenseSlot.end_time == end_time,
                 )
             )
+            if slot is None or slot.is_custom:
+                await _check_standard_slot(session, activity_id, slot_date, start_time, end_time)
             if slot is None:
                 session.add(
                     DefenseSlot(
@@ -874,16 +1002,20 @@ class DefaultImportWriter:
                     )
                 )
                 creates += 1
+            elif _slot_unchanged(slot, command["max_groups"]):
+                unchanged += 1
             else:
+                await require_editable_slot(session, slot)
+                slot.is_custom = False
                 slot.max_groups = command["max_groups"]
                 slot.version += 1
                 updates += 1
-        return creates, updates, 0
+        return creates, updates, unchanged
 
     async def _rooms(
         self, session: AsyncSession, batch: ImportBatch, commands: list[dict[str, Any]]
     ) -> tuple[int, int, int]:
-        creates = updates = 0
+        creates = updates = unchanged = 0
         for command in commands:
             room = await session.scalar(
                 select(Room).where(
@@ -903,36 +1035,30 @@ class DefaultImportWriter:
                 session.add(room)
                 await session.flush()
                 creates += 1
+                interval = (
+                    _room_interval(command["availability"]) if command["availability"] else None
+                )
             else:
                 if room.department_id != batch.department_id:
                     raise ValueError("room belongs to another department")
+                interval = await _missing_room_interval(session, room.id, command["availability"])
+                if room.capacity == command["capacity"] and interval is None:
+                    unchanged += 1
+                    continue
                 room.capacity = command["capacity"]
                 room.version += 1
                 updates += 1
-            if command["availability"]:
-                date_part, interval = command["availability"].split(" ", 1)
-                start_text, end_text = interval.split("-", 1)
-                available_date = date.fromisoformat(date_part)
-                start_time = time.fromisoformat(start_text)
-                end_time = time.fromisoformat(end_text)
-                exists = await session.scalar(
-                    select(RoomAvailability.id).where(
-                        RoomAvailability.room_id == room.id,
-                        RoomAvailability.available_date == available_date,
-                        RoomAvailability.start_time == start_time,
-                        RoomAvailability.end_time == end_time,
+            if interval is not None:
+                available_date, start_time, end_time = interval
+                session.add(
+                    RoomAvailability(
+                        room_id=room.id,
+                        available_date=available_date,
+                        start_time=start_time,
+                        end_time=end_time,
                     )
                 )
-                if exists is None:
-                    session.add(
-                        RoomAvailability(
-                            room_id=room.id,
-                            available_date=available_date,
-                            start_time=start_time,
-                            end_time=end_time,
-                        )
-                    )
-        return creates, updates, 0
+        return creates, updates, unchanged
 
 
 async def confirm_import(
@@ -940,7 +1066,7 @@ async def confirm_import(
     batch: ImportBatch,
     writer: ImportWriter,
     *,
-    actor_id: UUID,
+    actor_id: int,
     request_id: str,
 ) -> ImportResult:
     batch_id = batch.id
@@ -960,6 +1086,16 @@ async def confirm_import(
     commands = cast(list[dict[str, Any]], batch.preview.get("commands", []))
     try:
         creates, updates, unchanged = await writer.apply(session, batch, commands)
+        if (creates, updates, unchanged) != (
+            batch.create_count,
+            batch.update_count,
+            batch.unchanged_count,
+        ):
+            raise APIError(
+                status_code=409,
+                code="import_preview_changed",
+                message="预检后数据发生变化，导入数量与预检不一致。本次未写入，请重新选择文件并预检。",
+            )
         batch.status = ImportStatus.CONFIRMED
         batch.create_count = creates
         batch.update_count = updates
@@ -987,6 +1123,8 @@ async def confirm_import(
         if failed_batch is not None:
             failed_batch.status = ImportStatus.FAILED
             await session.commit()
+        if isinstance(exc, APIError):
+            raise
         raise APIError(
             status_code=500,
             code="import_write_failed",

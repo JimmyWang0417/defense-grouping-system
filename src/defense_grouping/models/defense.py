@@ -1,4 +1,3 @@
-import uuid
 from datetime import date, datetime, time
 from enum import StrEnum
 
@@ -14,11 +13,11 @@ from sqlalchemy import (
     String,
     Time,
     UniqueConstraint,
-    Uuid,
+    false,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
-from defense_grouping.db.base import Base, UUIDTimestampMixin, VersionMixin
+from defense_grouping.db.base import Base, NumberedRecord, VersionMixin
 
 
 class ActivityStatus(StrEnum):
@@ -48,17 +47,25 @@ class ConfirmationStatus(StrEnum):
     CONFIRMED = "confirmed"
 
 
-class DefenseActivity(UUIDTimestampMixin, VersionMixin, Base):
+class RescheduleStatus(StrEnum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    APPLIED = "applied"
+    SUPERSEDED = "superseded"
+
+
+class DefenseActivity(NumberedRecord, VersionMixin, Base):
     __tablename__ = "defense_activities"
 
-    department_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    department_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("departments.id", ondelete="RESTRICT"),
         nullable=False,
         index=True,
     )
-    academic_term_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid(as_uuid=True),
+    academic_term_id: Mapped[int | None] = mapped_column(
+        Integer,
         ForeignKey("academic_terms.id", ondelete="SET NULL"),
     )
     name: Mapped[str] = mapped_column(String(200), nullable=False)
@@ -77,7 +84,7 @@ class DefenseActivity(UUIDTimestampMixin, VersionMixin, Base):
     current_rule_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
 
 
-class DefenseSlot(UUIDTimestampMixin, VersionMixin, Base):
+class DefenseSlot(NumberedRecord, VersionMixin, Base):
     __tablename__ = "defense_slots"
     __table_args__ = (
         UniqueConstraint(
@@ -89,8 +96,8 @@ class DefenseSlot(UUIDTimestampMixin, VersionMixin, Base):
         ),
     )
 
-    activity_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    activity_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("defense_activities.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
@@ -99,31 +106,35 @@ class DefenseSlot(UUIDTimestampMixin, VersionMixin, Base):
     start_time: Mapped[time] = mapped_column(Time, nullable=False)
     end_time: Mapped[time] = mapped_column(Time, nullable=False)
     max_groups: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Per-group intervals remain addressable for archived versions, never for auto scheduling.
+    is_custom: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
 
 
 class ActivityRoom(Base):
     __tablename__ = "activity_rooms"
 
-    activity_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    activity_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("defense_activities.id", ondelete="CASCADE"),
         primary_key=True,
     )
-    room_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    room_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("rooms.id", ondelete="RESTRICT"),
         primary_key=True,
     )
 
 
-class ActivityRuleSet(UUIDTimestampMixin, Base):
+class ActivityRuleSet(NumberedRecord, Base):
     __tablename__ = "activity_rule_sets"
     __table_args__ = (
         UniqueConstraint("activity_id", "rule_version", name="uq_activity_rule_sets_version"),
     )
 
-    activity_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    activity_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("defense_activities.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
@@ -136,7 +147,7 @@ class ActivityRuleSet(UUIDTimestampMixin, Base):
     soft_weights: Mapped[dict[str, int]] = mapped_column(JSON, default=dict, nullable=False)
 
 
-class ScheduleJob(UUIDTimestampMixin, VersionMixin, Base):
+class ScheduleJob(NumberedRecord, VersionMixin, Base):
     __tablename__ = "schedule_jobs"
     __table_args__ = (
         UniqueConstraint(
@@ -146,14 +157,14 @@ class ScheduleJob(UUIDTimestampMixin, VersionMixin, Base):
         ),
     )
 
-    activity_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    activity_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("defense_activities.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
-    created_by_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    created_by_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("users.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -176,31 +187,31 @@ class ScheduleJob(UUIDTimestampMixin, VersionMixin, Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error_code: Mapped[str | None] = mapped_column(String(100))
     error_message: Mapped[str | None] = mapped_column(String(2000))
-    result_plan_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid(as_uuid=True),
+    result_plan_id: Mapped[int | None] = mapped_column(
+        Integer,
         ForeignKey("schedule_plans.id", ondelete="SET NULL", use_alter=True),
     )
 
 
-class SchedulePlan(UUIDTimestampMixin, VersionMixin, Base):
+class SchedulePlan(NumberedRecord, VersionMixin, Base):
     __tablename__ = "schedule_plans"
     __table_args__ = (
         UniqueConstraint("activity_id", "version_number", name="uq_schedule_plans_version"),
     )
 
-    activity_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    activity_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("defense_activities.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
     version_number: Mapped[int] = mapped_column(Integer, nullable=False)
-    source_plan_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid(as_uuid=True),
+    source_plan_id: Mapped[int | None] = mapped_column(
+        Integer,
         ForeignKey("schedule_plans.id", ondelete="SET NULL"),
     )
-    created_by_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    created_by_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("users.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -225,7 +236,7 @@ class SchedulePlan(UUIDTimestampMixin, VersionMixin, Base):
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-class DefenseGroup(UUIDTimestampMixin, VersionMixin, Base):
+class DefenseGroup(NumberedRecord, VersionMixin, Base):
     __tablename__ = "defense_groups"
     __table_args__ = (
         UniqueConstraint("plan_id", "code", name="uq_defense_groups_plan_code"),
@@ -237,45 +248,45 @@ class DefenseGroup(UUIDTimestampMixin, VersionMixin, Base):
         ),
     )
 
-    plan_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    plan_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("schedule_plans.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
     code: Mapped[str] = mapped_column(String(40), nullable=False)
-    slot_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    slot_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("defense_slots.id", ondelete="RESTRICT"),
         nullable=False,
     )
-    room_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    room_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("rooms.id", ondelete="RESTRICT"),
         nullable=False,
     )
 
 
-class PanelAssignment(UUIDTimestampMixin, Base):
+class PanelAssignment(NumberedRecord, Base):
     __tablename__ = "panel_assignments"
     __table_args__ = (
         UniqueConstraint("group_id", "teacher_id", name="uq_panel_assignments_group_teacher"),
     )
 
-    plan_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    plan_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("schedule_plans.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
-    group_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    group_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("defense_groups.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
-    teacher_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    teacher_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("teachers.id", ondelete="RESTRICT"),
         nullable=False,
         index=True,
@@ -283,37 +294,70 @@ class PanelAssignment(UUIDTimestampMixin, Base):
     is_chair: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 
-class StudentAssignment(UUIDTimestampMixin, Base):
+class RescheduleRequest(NumberedRecord, Base):
+    __tablename__ = "reschedule_requests"
+
+    panel_assignment_id: Mapped[int] = mapped_column(
+        ForeignKey("panel_assignments.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    requester_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    requested_slot_id: Mapped[int | None] = mapped_column(
+        ForeignKey("defense_slots.id", ondelete="SET NULL")
+    )
+    original_slot_label: Mapped[str] = mapped_column(String(80), nullable=False)
+    requested_slot_label: Mapped[str] = mapped_column(String(80), nullable=False)
+    reason: Mapped[str] = mapped_column(String(500), nullable=False)
+    status: Mapped[RescheduleStatus] = mapped_column(
+        Enum(
+            RescheduleStatus,
+            name="reschedule_status",
+            native_enum=False,
+            values_callable=lambda values: [value.value for value in values],
+        ),
+        default=RescheduleStatus.PENDING,
+        nullable=False,
+    )
+    reviewer_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    review_note: Mapped[str | None] = mapped_column(String(500))
+    draft_plan_id: Mapped[int | None] = mapped_column(
+        ForeignKey("schedule_plans.id", ondelete="SET NULL"), index=True
+    )
+
+
+class StudentAssignment(NumberedRecord, Base):
     __tablename__ = "student_assignments"
     __table_args__ = (
         UniqueConstraint("plan_id", "student_id", name="uq_student_assignments_plan_student"),
     )
 
-    plan_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    plan_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("schedule_plans.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
-    group_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    group_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("defense_groups.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
-    student_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    student_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("students.id", ondelete="RESTRICT"),
         nullable=False,
         index=True,
     )
 
 
-class TeacherConfirmation(UUIDTimestampMixin, VersionMixin, Base):
+class TeacherConfirmation(NumberedRecord, VersionMixin, Base):
     __tablename__ = "teacher_confirmations"
 
-    panel_assignment_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    panel_assignment_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("panel_assignments.id", ondelete="CASCADE"),
         nullable=False,
         unique=True,

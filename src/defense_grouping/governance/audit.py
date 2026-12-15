@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from uuid import UUID
 
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -46,10 +45,10 @@ def _summary(value: Mapping[str, object] | None) -> dict[str, object] | None:
 async def write_audit(
     session: AsyncSession,
     *,
-    actor_id: UUID | None,
+    actor_id: int | None,
     action: str,
     object_type: str,
-    object_id: UUID | None,
+    object_id: int | None,
     request_id: str,
     before_summary: Mapping[str, object] | None,
     after_summary: Mapping[str, object] | None,

@@ -2,7 +2,6 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import date, time
 from pathlib import Path
-from uuid import UUID
 
 import httpx2
 import pytest_asyncio
@@ -39,9 +38,9 @@ class MasterHarness:
     client: httpx2.AsyncClient
     app: FastAPI
     database: Database
-    department_id: UUID
-    other_department_id: UUID
-    other_teacher_id: UUID
+    department_id: int
+    other_department_id: int
+    other_teacher_id: int
 
     async def token(self, username: str = "academic-admin") -> str:
         response = await self.client.post(
@@ -57,11 +56,11 @@ class MasterHarness:
 
 @dataclass(frozen=True)
 class ConfiguredSchedule:
-    activity_id: UUID
-    student_ids: tuple[UUID, ...]
-    teacher_ids: tuple[UUID, ...]
-    slot_ids: tuple[UUID, ...]
-    room_ids: tuple[UUID, ...]
+    activity_id: int
+    student_ids: tuple[int, ...]
+    teacher_ids: tuple[int, ...]
+    slot_ids: tuple[int, ...]
+    room_ids: tuple[int, ...]
 
 
 @pytest_asyncio.fixture

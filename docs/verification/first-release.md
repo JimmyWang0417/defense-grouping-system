@@ -2,8 +2,8 @@
 
 验证日期：2026-09-18 至 2026-09-19（Asia/Shanghai）
 首个自动发布基线：`32eb008328cfc942a05ce30843e75678f6fbe4d0`
-平台：Manjaro Linux 6.12.108-1-MANJARO x86_64，glibc 2.44  
-运行时：Python 3.13.9，SQLite 3.50.4，PostgreSQL 17（testcontainers），Docker 29.7.2  
+平台：Manjaro Linux 6.12.108-1-MANJARO x86_64，glibc 2.44
+运行时：Python 3.13.9，SQLite 3.50.4，PostgreSQL 17（testcontainers），Docker 29.7.2
 关键库：Flet 1.0.0，SQLAlchemy 2.0.54，OR-Tools 9.15.6755
 
 ## 自动化证据

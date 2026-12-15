@@ -1,14 +1,14 @@
 from datetime import datetime
 from typing import Literal
-from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from defense_grouping.db.types import RecordID
 from defense_grouping.models.governance import ApprovalStatus
 
 
 class ExceptionRequest(BaseModel):
-    activity_id: UUID
+    activity_id: RecordID
     constraint_code: Literal[
         "advisor_conflict",
         "course_conflict",
@@ -16,10 +16,10 @@ class ExceptionRequest(BaseModel):
         "workload_limit",
     ]
     subject_type: Literal["teacher_student", "person_slot", "teacher"]
-    teacher_id: UUID | None = None
-    student_id: UUID | None = None
-    person_id: UUID | None = None
-    slot_id: UUID | None = None
+    teacher_id: RecordID | None = None
+    student_id: RecordID | None = None
+    person_id: RecordID | None = None
+    slot_id: RecordID | None = None
     reason: str = Field(min_length=10, max_length=1000)
     expires_at: datetime
 
@@ -55,19 +55,20 @@ class ExceptionRequest(BaseModel):
 
 
 class ExceptionRead(BaseModel):
+    requester_name: str | None = None
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
-    activity_id: UUID
+    id: RecordID
+    activity_id: RecordID
     constraint_code: str
     subject_type: str
-    teacher_id: UUID | None
-    student_id: UUID | None
-    person_id: UUID | None
-    slot_id: UUID | None
+    teacher_id: RecordID | None
+    student_id: RecordID | None
+    person_id: RecordID | None
+    slot_id: RecordID | None
     reason: str
-    requester_id: UUID
-    approver_id: UUID | None
+    requester_id: RecordID
+    approver_id: RecordID | None
     expires_at: datetime
     status: ApprovalStatus
     decided_at: datetime | None
@@ -75,14 +76,21 @@ class ExceptionRead(BaseModel):
     version: int
 
 
+class ExceptionListItem(ExceptionRead):
+    """Current viewer's departmental authority, independent of the requester's identity."""
+
+    can_approve_exceptions: bool = False
+
+
 class AuditRead(BaseModel):
+    actor_name: str | None = None
     model_config = ConfigDict(from_attributes=True)
 
-    id: UUID
-    actor_id: UUID | None
+    id: RecordID
+    actor_id: RecordID | None
     action: str
     object_type: str
-    object_id: UUID | None
+    object_id: RecordID | None
     request_id: str
     before_summary: dict[str, object] | None
     after_summary: dict[str, object] | None

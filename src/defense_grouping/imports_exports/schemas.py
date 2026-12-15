@@ -1,8 +1,8 @@
 from enum import StrEnum
-from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from defense_grouping.db.types import RecordID
 from defense_grouping.models.governance import ImportStatus
 
 
@@ -30,7 +30,7 @@ class ImportIssue(BaseModel):
 
 
 class ImportPreview(BaseModel):
-    id: UUID
+    id: RecordID
     kind: ImportKind
     status: ImportStatus
     progress: int
@@ -38,10 +38,11 @@ class ImportPreview(BaseModel):
     updates: int
     unchanged: int
     issues: list[ImportIssue]
+    changes: list[str] = Field(default_factory=list)
 
 
 class ImportResult(BaseModel):
-    id: UUID
+    id: RecordID
     status: ImportStatus
     creates: int
     updates: int

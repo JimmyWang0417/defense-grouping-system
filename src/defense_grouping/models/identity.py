@@ -1,11 +1,10 @@
-import uuid
 from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, String, UniqueConstraint, Uuid
+from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from defense_grouping.db.base import Base, UUIDTimestampMixin, VersionMixin
+from defense_grouping.db.base import Base, NumberedRecord, VersionMixin
 
 
 class Role(StrEnum):
@@ -14,7 +13,7 @@ class Role(StrEnum):
     TEACHER = "teacher"
 
 
-class User(UUIDTimestampMixin, VersionMixin, Base):
+class User(NumberedRecord, VersionMixin, Base):
     __tablename__ = "users"
 
     username: Mapped[str] = mapped_column(String(80), nullable=False, unique=True, index=True)
@@ -24,7 +23,7 @@ class User(UUIDTimestampMixin, VersionMixin, Base):
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-class RoleAssignment(UUIDTimestampMixin, Base):
+class RoleAssignment(NumberedRecord, Base):
     __tablename__ = "role_assignments"
     __table_args__ = (
         UniqueConstraint(
@@ -35,8 +34,8 @@ class RoleAssignment(UUIDTimestampMixin, Base):
         ),
     )
 
-    user_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    user_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
@@ -50,19 +49,19 @@ class RoleAssignment(UUIDTimestampMixin, Base):
         ),
         nullable=False,
     )
-    department_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid(as_uuid=True),
+    department_id: Mapped[int | None] = mapped_column(
+        Integer,
         ForeignKey("departments.id", ondelete="CASCADE"),
         index=True,
     )
     can_approve_exceptions: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 
-class RefreshToken(UUIDTimestampMixin, Base):
+class RefreshToken(NumberedRecord, Base):
     __tablename__ = "refresh_tokens"
 
-    user_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    user_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
         index=True,

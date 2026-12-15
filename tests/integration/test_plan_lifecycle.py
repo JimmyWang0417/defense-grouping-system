@@ -1,5 +1,3 @@
-from uuid import UUID
-
 import pytest
 
 from defense_grouping.models.master import Student
@@ -132,7 +130,7 @@ async def test_publication_revalidation_failure_restores_draft(
     async with master_harness.database.session() as session:
         student = await session.get(Student, configured_schedule.student_ids[0])
         assert student is not None
-        student.advisor_id = UUID(panel_teacher_id)
+        student.advisor_id = int(panel_teacher_id)
         await session.commit()
 
     response = await master_harness.client.post(

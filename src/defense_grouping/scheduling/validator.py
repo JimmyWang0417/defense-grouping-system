@@ -2,8 +2,10 @@ from collections import Counter, defaultdict
 
 from defense_grouping.scheduling.domain import (
     ApprovedException,
+    GroupSolution,
     ScheduleSolution,
     SchedulingInput,
+    SlotSupply,
     ValidationReport,
     Violation,
 )
@@ -84,6 +86,57 @@ def find_workload_exception(
         ),
         None,
     )
+
+
+def _interval_conflicts(
+    slots: dict[str, SlotSupply], groups: tuple[GroupSolution, ...]
+) -> list[Violation]:
+    """A changed start time can overlap another slot even if their IDs differ."""
+    windows = {
+        key: (s.starts_at, s.ends_at)
+        for key, s in slots.items()
+        if s.starts_at is not None and s.ends_at is not None
+    }
+    if not windows:
+        return []
+    problems: list[Violation] = []
+    # In a half-open interval the active set only grows at a start boundary.
+    # Include unoccupied standard slots, since their capacities apply to custom times too.
+    for moment in sorted({start for start, _end in windows.values()}):
+        active = {key for key, (start, end) in windows.items() if start <= moment < end}
+        concurrent = [g for g in groups if g.slot_id in active]
+        if not concurrent:
+            continue
+        standard_limits = [slots[k].max_groups for k in active if not slots[k].is_custom]
+        if (
+            standard_limits
+            and len(concurrent) > min(standard_limits)
+            and any(slots[g.slot_id].is_custom for g in concurrent)
+        ):
+            problems.append(
+                Violation("slot_group_limit_exceeded", "实际同时答辩的组数超过时段上限")
+            )
+        for index, group in enumerate(concurrent):
+            for other in concurrent[:index]:
+                if other.slot_id == group.slot_id:
+                    continue  # The ordinary per-slot checks below handle exact matches.
+                if group.room_id == other.room_id:
+                    problems.append(
+                        Violation(
+                            "room_double_booked",
+                            "教室已被另一组占用，两个时段有重叠",
+                            (group.id, other.id),
+                        )
+                    )
+                if set(group.teacher_ids).intersection(other.teacher_ids):
+                    problems.append(
+                        Violation(
+                            "teacher_double_booked",
+                            "同一教师的两场答辩时间重叠",
+                            (group.id, other.id),
+                        )
+                    )
+    return problems
 
 
 def validate_solution(data: SchedulingInput, solution: ScheduleSolution) -> ValidationReport:
@@ -325,4 +378,5 @@ def validate_solution(data: SchedulingInput, solution: ScheduleSolution) -> Vali
         else:
             used_exceptions.add(approved.id)
 
+    violations.extend(_interval_conflicts(slots, solution.groups))
     return ValidationReport(tuple(violations), frozenset(used_exceptions))

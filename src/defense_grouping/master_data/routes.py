@@ -1,5 +1,5 @@
+from collections.abc import Sequence
 from typing import Annotated, Any
-from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy import Select, delete, func, or_, select
@@ -9,13 +9,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from defense_grouping.api.dependencies import get_db_session
 from defense_grouping.api.errors import APIError
 from defense_grouping.auth.permissions import Principal, require_roles
-from defense_grouping.db.base import as_utc
+from defense_grouping.db.types import PersonType
+from defense_grouping.master_data.activity_resources import (
+    require_editable_slot,
+    selected_room_ids,
+    standard_slots,
+    used_room_ids,
+)
+from defense_grouping.master_data.availability import (
+    room_window_read,
+    save_person_interval,
+    save_room_window,
+)
 from defense_grouping.master_data.schemas import (
     AcademicTermCreate,
     AcademicTermRead,
     AcademicTermUpdate,
     ActivityCreate,
     ActivityRead,
+    ActivityResourcesRead,
     ActivityRoomsWrite,
     ActivityRulesRead,
     ActivityRulesWrite,
@@ -35,6 +47,9 @@ from defense_grouping.master_data.schemas import (
     OccupancyRead,
     OccupancyUpdate,
     Page,
+    RoomAvailabilityCreate,
+    RoomAvailabilityRead,
+    RoomAvailabilityUpdate,
     RoomCreate,
     RoomRead,
     RoomUpdate,
@@ -56,12 +71,10 @@ from defense_grouping.master_data.service import (
     create_slot,
     create_student,
     create_teacher,
-    ensure_person_in_department,
     get_activity_scoped,
-    interval_fingerprint,
     list_teachers,
-    normalized_utc,
     require_department_scope,
+    resolve_advisor,
     scoped_department_ids,
     set_activity_rooms,
     student_read,
@@ -69,8 +82,18 @@ from defense_grouping.master_data.service import (
     validate_directions,
     write_rules,
 )
-from defense_grouping.models.availability import CourseOccupancy, LeaveRecord, Room
-from defense_grouping.models.defense import ActivityRuleSet, DefenseActivity, DefenseSlot
+from defense_grouping.models.availability import (
+    CourseOccupancy,
+    LeaveRecord,
+    Room,
+    RoomAvailability,
+)
+from defense_grouping.models.defense import (
+    ActivityRuleSet,
+    DefenseActivity,
+    DefenseSlot,
+    SchedulePlan,
+)
 from defense_grouping.models.identity import Role
 from defense_grouping.models.master import (
     AcademicTerm,
@@ -82,6 +105,7 @@ from defense_grouping.models.master import (
     Teacher,
     TeacherDirection,
 )
+from defense_grouping.scheduling.reschedule import lock_activity
 
 router = APIRouter(prefix="/api/v1")
 
@@ -165,7 +189,7 @@ async def add_department(
 
 @router.patch("/departments/{department_id}", response_model=DepartmentRead)
 async def edit_department(
-    department_id: UUID,
+    department_id: int,
     payload: DepartmentUpdate,
     _principal: SystemAdmin,
     session: Session,
@@ -183,7 +207,7 @@ async def edit_department(
 
 @router.delete("/departments/{department_id}", status_code=204)
 async def remove_department(
-    department_id: UUID, _principal: SystemAdmin, session: Session
+    department_id: int, _principal: SystemAdmin, session: Session
 ) -> Response:
     department = await session.get(Department, department_id)
     if department is None:
@@ -227,7 +251,7 @@ async def add_major(
 
 @router.patch("/majors/{major_id}", response_model=MajorRead)
 async def edit_major(
-    major_id: UUID,
+    major_id: int,
     payload: DepartmentChildUpdate,
     principal: ScopedAdmin,
     session: Session,
@@ -245,7 +269,7 @@ async def edit_major(
 
 
 @router.delete("/majors/{major_id}", status_code=204)
-async def remove_major(major_id: UUID, principal: ScopedAdmin, session: Session) -> Response:
+async def remove_major(major_id: int, principal: ScopedAdmin, session: Session) -> Response:
     major = await session.get(Major, major_id)
     if major is None:
         raise APIError(status_code=404, code="major_not_found", message="专业不存在")
@@ -295,7 +319,7 @@ async def add_direction(
 
 @router.patch("/directions/{direction_id}", response_model=DirectionRead)
 async def edit_direction(
-    direction_id: UUID,
+    direction_id: int,
     payload: DirectionUpdate,
     principal: ScopedAdmin,
     session: Session,
@@ -313,9 +337,7 @@ async def edit_direction(
 
 
 @router.delete("/directions/{direction_id}", status_code=204)
-async def remove_direction(
-    direction_id: UUID, principal: ScopedAdmin, session: Session
-) -> Response:
+async def remove_direction(direction_id: int, principal: ScopedAdmin, session: Session) -> Response:
     direction = await session.get(Direction, direction_id)
     if direction is None:
         raise APIError(status_code=404, code="direction_not_found", message="专业方向不存在")
@@ -353,7 +375,7 @@ async def add_teacher(
 
 @router.patch("/teachers/{teacher_id}", response_model=TeacherRead)
 async def edit_teacher(
-    teacher_id: UUID,
+    teacher_id: int,
     payload: TeacherUpdate,
     principal: ScopedAdmin,
     session: Session,
@@ -383,7 +405,7 @@ async def edit_teacher(
 
 
 @router.delete("/teachers/{teacher_id}", status_code=204)
-async def remove_teacher(teacher_id: UUID, principal: ScopedAdmin, session: Session) -> Response:
+async def remove_teacher(teacher_id: int, principal: ScopedAdmin, session: Session) -> Response:
     teacher = await session.get(Teacher, teacher_id)
     if teacher is None:
         raise APIError(status_code=404, code="teacher_not_found", message="教师不存在")
@@ -431,7 +453,7 @@ async def add_student(
 
 @router.patch("/students/{student_id}", response_model=StudentRead)
 async def edit_student(
-    student_id: UUID,
+    student_id: int,
     payload: StudentUpdate,
     principal: ScopedAdmin,
     session: Session,
@@ -448,13 +470,12 @@ async def edit_student(
                 status_code=422, code="major_department_mismatch", message="专业不属于学生院系"
             )
     if payload.advisor_id is not None:
-        advisor = await session.get(Teacher, payload.advisor_id)
-        if advisor is None or advisor.department_id != student.department_id:
-            raise APIError(
-                status_code=422, code="advisor_department_mismatch", message="导师不属于学生院系"
-            )
+        advisor = await resolve_advisor(
+            session, student.department_id, payload.advisor_id, number_only=payload.number_only
+        )
+        student.advisor_id = advisor.id
     for name, value in payload.model_dump(
-        exclude_unset=True, exclude={"version", "direction_ids"}
+        exclude_unset=True, exclude={"version", "direction_ids", "advisor_id", "number_only"}
     ).items():
         setattr(student, name, value)
     if payload.direction_ids is not None:
@@ -474,7 +495,7 @@ async def edit_student(
 
 
 @router.delete("/students/{student_id}", status_code=204)
-async def remove_student(student_id: UUID, principal: ScopedAdmin, session: Session) -> Response:
+async def remove_student(student_id: int, principal: ScopedAdmin, session: Session) -> Response:
     student = await session.get(Student, student_id)
     if student is None:
         raise APIError(status_code=404, code="student_not_found", message="学生不存在")
@@ -535,7 +556,7 @@ async def add_term(
 
 @router.patch("/terms/{term_id}", response_model=AcademicTermRead)
 async def edit_term(
-    term_id: UUID,
+    term_id: int,
     payload: AcademicTermUpdate,
     principal: ScopedAdmin,
     session: Session,
@@ -560,13 +581,32 @@ async def edit_term(
 
 
 @router.delete("/terms/{term_id}", status_code=204)
-async def remove_term(term_id: UUID, principal: ScopedAdmin, session: Session) -> Response:
+async def remove_term(term_id: int, principal: ScopedAdmin, session: Session) -> Response:
     term = await session.get(AcademicTerm, term_id)
     if term is None:
         raise APIError(status_code=404, code="term_not_found", message="学期不存在")
     require_department_scope(principal, term.department_id)
     await delete_or_conflict(session, term)
     return Response(status_code=204)
+
+
+async def interval_people(
+    session: AsyncSession, rows: Sequence[CourseOccupancy | LeaveRecord]
+) -> dict[tuple[int, int], dict[str, str]]:
+    result = {}
+    teachers = {row.person_id for row in rows if row.person_type == PersonType.TEACHER}
+    students = {row.person_id for row in rows if row.person_type == PersonType.STUDENT}
+    for teacher in await session.scalars(select(Teacher).where(Teacher.id.in_(teachers))):
+        result[(teacher.department_id, teacher.id)] = {
+            "person_number": teacher.employee_number,
+            "person_name": teacher.name,
+        }
+    for student in await session.scalars(select(Student).where(Student.id.in_(students))):
+        result[(student.department_id, student.id)] = {
+            "person_number": student.student_number,
+            "person_name": student.name,
+        }
+    return result
 
 
 @router.get("/occupancies", response_model=Page[OccupancyRead])
@@ -589,8 +629,14 @@ async def occupancies(
         page,
         page_size,
     )
+    people = await interval_people(session, rows)
     return Page[OccupancyRead](
-        items=[OccupancyRead.model_validate(row) for row in rows],
+        items=[
+            OccupancyRead.model_validate(row).model_copy(
+                update=people.get((row.department_id, row.person_id), {})
+            )
+            for row in rows
+        ],
         page=page,
         page_size=page_size,
         total=total,
@@ -603,34 +649,18 @@ async def add_occupancy(
     principal: ScopedAdmin,
     session: Session,
 ) -> OccupancyRead:
-    require_department_scope(principal, payload.department_id)
-    await ensure_person_in_department(
-        session, payload.department_id, payload.person_type, payload.person_id
-    )
-    start = normalized_utc(payload.starts_at)
-    end = normalized_utc(payload.ends_at)
-    fingerprint = interval_fingerprint(payload.person_type, payload.person_id, start, end)
-    occupancy = CourseOccupancy(
-        department_id=payload.department_id,
-        person_type=payload.person_type,
-        person_id=payload.person_id,
-        starts_at=start,
-        ends_at=end,
-        source_fingerprint=fingerprint,
-        academic_term_id=payload.academic_term_id,
-        teaching_week=payload.teaching_week,
-        weekday=payload.weekday,
-        start_section=payload.start_section,
-        end_section=payload.end_section,
-    )
-    session.add(occupancy)
+    occupancy = CourseOccupancy()
+    await save_person_interval(session, principal, occupancy, payload)
     await session.commit()
-    return OccupancyRead.model_validate(occupancy)
+    people = await interval_people(session, [occupancy])
+    return OccupancyRead.model_validate(occupancy).model_copy(
+        update=people.get((occupancy.department_id, occupancy.person_id), {})
+    )
 
 
 @router.patch("/occupancies/{occupancy_id}", response_model=OccupancyRead)
 async def edit_occupancy(
-    occupancy_id: UUID,
+    occupancy_id: int,
     payload: OccupancyUpdate,
     principal: ScopedAdmin,
     session: Session,
@@ -638,26 +668,16 @@ async def edit_occupancy(
     occupancy = await session.get(CourseOccupancy, occupancy_id)
     if occupancy is None:
         raise APIError(status_code=404, code="occupancy_not_found", message="课程占用不存在")
-    require_department_scope(principal, occupancy.department_id)
-    check_version(occupancy.version, payload.version)
-    start = normalized_utc(payload.starts_at) if payload.starts_at else as_utc(occupancy.starts_at)
-    end = normalized_utc(payload.ends_at) if payload.ends_at else as_utc(occupancy.ends_at)
-    if end <= start:
-        raise APIError(status_code=422, code="invalid_interval", message="结束时间必须晚于开始时间")
-    occupancy.starts_at = start
-    occupancy.ends_at = end
-    occupancy.source_fingerprint = interval_fingerprint(
-        occupancy.person_type, occupancy.person_id, start, end
-    )
-    occupancy.version += 1
+    await save_person_interval(session, principal, occupancy, payload)
     await session.commit()
-    return OccupancyRead.model_validate(occupancy)
+    people = await interval_people(session, [occupancy])
+    return OccupancyRead.model_validate(occupancy).model_copy(
+        update=people.get((occupancy.department_id, occupancy.person_id), {})
+    )
 
 
 @router.delete("/occupancies/{occupancy_id}", status_code=204)
-async def remove_occupancy(
-    occupancy_id: UUID, principal: ScopedAdmin, session: Session
-) -> Response:
+async def remove_occupancy(occupancy_id: int, principal: ScopedAdmin, session: Session) -> Response:
     occupancy = await session.get(CourseOccupancy, occupancy_id)
     if occupancy is None:
         raise APIError(status_code=404, code="occupancy_not_found", message="课程占用不存在")
@@ -686,8 +706,14 @@ async def leaves(
         page,
         page_size,
     )
+    people = await interval_people(session, rows)
     return Page[LeaveRead](
-        items=[LeaveRead.model_validate(row) for row in rows],
+        items=[
+            LeaveRead.model_validate(row).model_copy(
+                update=people.get((row.department_id, row.person_id), {})
+            )
+            for row in rows
+        ],
         page=page,
         page_size=page_size,
         total=total,
@@ -696,29 +722,18 @@ async def leaves(
 
 @router.post("/leaves", response_model=LeaveRead, status_code=201)
 async def add_leave(payload: LeaveCreate, principal: ScopedAdmin, session: Session) -> LeaveRead:
-    require_department_scope(principal, payload.department_id)
-    await ensure_person_in_department(
-        session, payload.department_id, payload.person_type, payload.person_id
-    )
-    start = normalized_utc(payload.starts_at)
-    end = normalized_utc(payload.ends_at)
-    leave = LeaveRecord(
-        department_id=payload.department_id,
-        person_type=payload.person_type,
-        person_id=payload.person_id,
-        starts_at=start,
-        ends_at=end,
-        reason=payload.reason.strip(),
-        source_fingerprint=interval_fingerprint(payload.person_type, payload.person_id, start, end),
-    )
-    session.add(leave)
+    leave = LeaveRecord()
+    await save_person_interval(session, principal, leave, payload)
     await session.commit()
-    return LeaveRead.model_validate(leave)
+    people = await interval_people(session, [leave])
+    return LeaveRead.model_validate(leave).model_copy(
+        update=people.get((leave.department_id, leave.person_id), {})
+    )
 
 
 @router.patch("/leaves/{leave_id}", response_model=LeaveRead)
 async def edit_leave(
-    leave_id: UUID,
+    leave_id: int,
     payload: LeaveUpdate,
     principal: ScopedAdmin,
     session: Session,
@@ -726,32 +741,72 @@ async def edit_leave(
     leave = await session.get(LeaveRecord, leave_id)
     if leave is None:
         raise APIError(status_code=404, code="leave_not_found", message="请假记录不存在")
-    require_department_scope(principal, leave.department_id)
-    check_version(leave.version, payload.version)
-    start = normalized_utc(payload.starts_at) if payload.starts_at else as_utc(leave.starts_at)
-    end = normalized_utc(payload.ends_at) if payload.ends_at else as_utc(leave.ends_at)
-    if end <= start:
-        raise APIError(status_code=422, code="invalid_interval", message="结束时间必须晚于开始时间")
-    for name, value in payload.model_dump(
-        exclude_unset=True, exclude={"version", "starts_at", "ends_at"}
-    ).items():
-        setattr(leave, name, value)
-    leave.starts_at = start
-    leave.ends_at = end
-    leave.source_fingerprint = interval_fingerprint(leave.person_type, leave.person_id, start, end)
-    leave.version += 1
+    await save_person_interval(session, principal, leave, payload)
     await session.commit()
-    return LeaveRead.model_validate(leave)
+    people = await interval_people(session, [leave])
+    return LeaveRead.model_validate(leave).model_copy(
+        update=people.get((leave.department_id, leave.person_id), {})
+    )
 
 
 @router.delete("/leaves/{leave_id}", status_code=204)
-async def remove_leave(leave_id: UUID, principal: ScopedAdmin, session: Session) -> Response:
+async def remove_leave(leave_id: int, principal: ScopedAdmin, session: Session) -> Response:
     leave = await session.get(LeaveRecord, leave_id)
     if leave is None:
         raise APIError(status_code=404, code="leave_not_found", message="请假记录不存在")
     require_department_scope(principal, leave.department_id)
     await delete_or_conflict(session, leave)
     return Response(status_code=204)
+
+
+@router.get("/room-availabilities", response_model=Page[RoomAvailabilityRead])
+async def room_availabilities(
+    principal: ScopedAdmin,
+    session: Session,
+    page: PageNumber = 1,
+    page_size: PageSize = 50,
+) -> Page[RoomAvailabilityRead]:
+    statement = select(RoomAvailability, Room).join(Room, Room.id == RoomAvailability.room_id)
+    scope = scoped_department_ids(principal)
+    if scope is not None:
+        statement = statement.where(Room.department_id.in_(scope))
+    total = await session.scalar(select(func.count()).select_from(statement.subquery()))
+    results = await session.execute(
+        statement.order_by(
+            RoomAvailability.available_date, RoomAvailability.start_time, RoomAvailability.id
+        )
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    return Page[RoomAvailabilityRead](
+        items=[room_window_read(item, room) for item, room in results],
+        page=page,
+        page_size=page_size,
+        total=total or 0,
+    )
+
+
+@router.post("/room-availabilities", response_model=RoomAvailabilityRead, status_code=201)
+async def add_room_availability(
+    payload: RoomAvailabilityCreate,
+    principal: ScopedAdmin,
+    session: Session,
+) -> RoomAvailabilityRead:
+    saved = await save_room_window(session, principal, payload)
+    await session.commit()
+    return saved
+
+
+@router.patch("/room-availabilities/{window_id}", response_model=RoomAvailabilityRead)
+async def edit_room_availability(
+    window_id: int,
+    payload: RoomAvailabilityUpdate,
+    principal: ScopedAdmin,
+    session: Session,
+) -> RoomAvailabilityRead:
+    saved = await save_room_window(session, principal, payload, window_id)
+    await session.commit()
+    return saved
 
 
 @router.get("/rooms", response_model=Page[RoomRead])
@@ -800,7 +855,7 @@ async def add_room(payload: RoomCreate, principal: ScopedAdmin, session: Session
 
 @router.patch("/rooms/{room_id}", response_model=RoomRead)
 async def edit_room(
-    room_id: UUID,
+    room_id: int,
     payload: RoomUpdate,
     principal: ScopedAdmin,
     session: Session,
@@ -818,7 +873,7 @@ async def edit_room(
 
 
 @router.delete("/rooms/{room_id}", status_code=204)
-async def remove_room(room_id: UUID, principal: ScopedAdmin, session: Session) -> Response:
+async def remove_room(room_id: int, principal: ScopedAdmin, session: Session) -> Response:
     room = await session.get(Room, room_id)
     if room is None:
         raise APIError(status_code=404, code="room_not_found", message="教室不存在")
@@ -866,7 +921,7 @@ async def add_activity(
 
 @router.patch("/activities/{activity_id}", response_model=ActivityRead)
 async def edit_activity(
-    activity_id: UUID,
+    activity_id: int,
     payload: ActivityUpdate,
     principal: ScopedAdmin,
     session: Session,
@@ -881,39 +936,52 @@ async def edit_activity(
 
 
 @router.delete("/activities/{activity_id}", status_code=204)
-async def remove_activity(activity_id: UUID, principal: ScopedAdmin, session: Session) -> Response:
+async def remove_activity(activity_id: int, principal: ScopedAdmin, session: Session) -> Response:
     activity = await get_activity_scoped(session, principal, activity_id)
+    await lock_activity(session, activity_id)
+    if (
+        await session.scalar(
+            select(SchedulePlan.id).where(SchedulePlan.activity_id == activity_id).limit(1)
+        )
+        is not None
+    ):
+        raise APIError(
+            status_code=409,
+            code="activity_in_use",
+            message="此活动已有排程方案，无法删除。请到「方案管理」通过「调整时间」另存草稿。",
+        )
     await delete_or_conflict(session, activity)
     return Response(status_code=204)
 
 
 @router.get("/activities/{activity_id}/slots", response_model=list[SlotRead])
-async def slots(activity_id: UUID, principal: ScopedAdmin, session: Session) -> list[SlotRead]:
+async def slots(activity_id: int, principal: ScopedAdmin, session: Session) -> list[SlotRead]:
     await get_activity_scoped(session, principal, activity_id)
-    rows = (
-        await session.scalars(
-            select(DefenseSlot)
-            .where(DefenseSlot.activity_id == activity_id)
-            .order_by(DefenseSlot.slot_date, DefenseSlot.start_time)
-        )
-    ).all()
-    return [
-        SlotRead(
-            id=row.id,
-            activity_id=row.activity_id,
-            date=row.slot_date,
-            start_time=row.start_time,
-            end_time=row.end_time,
-            max_groups=row.max_groups,
-            version=row.version,
-        )
-        for row in rows
-    ]
+    return await standard_slots(session, activity_id)
+
+
+@router.get("/activities/{activity_id}/resources", response_model=ActivityResourcesRead)
+async def activity_resources(
+    activity_id: int, principal: ScopedAdmin, session: Session
+) -> ActivityResourcesRead:
+    activity = await get_activity_scoped(session, principal, activity_id)
+    rooms = await session.scalars(
+        select(Room)
+        .where(Room.department_id == activity.department_id)
+        .order_by(Room.campus, Room.building, Room.name)
+    )
+    return ActivityResourcesRead(
+        activity=ActivityRead.model_validate(activity),
+        slots=await standard_slots(session, activity_id),
+        rooms=[RoomRead.model_validate(room) for room in rooms],
+        selected_room_ids=sorted(await selected_room_ids(session, activity_id)),
+        used_room_ids=sorted(await used_room_ids(session, activity_id)),
+    )
 
 
 @router.post("/activities/{activity_id}/slots", response_model=SlotRead, status_code=201)
 async def add_slot(
-    activity_id: UUID,
+    activity_id: int,
     payload: SlotWrite,
     principal: ScopedAdmin,
     session: Session,
@@ -923,21 +991,28 @@ async def add_slot(
 
 @router.put("/activities/{activity_id}/slots/{slot_id}", response_model=SlotRead)
 async def edit_slot(
-    activity_id: UUID,
-    slot_id: UUID,
+    activity_id: int,
+    slot_id: int,
     payload: SlotUpdate,
     principal: ScopedAdmin,
     session: Session,
 ) -> SlotRead:
     await get_activity_scoped(session, principal, activity_id)
+    await lock_activity(session, activity_id)
     slot = await session.get(DefenseSlot, slot_id)
-    if slot is None or slot.activity_id != activity_id:
+    if slot is None or slot.is_custom or slot.activity_id != activity_id:
         raise APIError(status_code=404, code="slot_not_found", message="答辩时段不存在")
     check_version(slot.version, payload.version)
+    await require_editable_slot(session, slot)
     overlap = await session.scalar(
         select(DefenseSlot.id).where(
             DefenseSlot.activity_id == activity_id,
             DefenseSlot.id != slot_id,
+            or_(
+                DefenseSlot.is_custom.is_(False),
+                (DefenseSlot.start_time == payload.start_time)
+                & (DefenseSlot.end_time == payload.end_time),
+            ),
             DefenseSlot.slot_date == payload.date,
             DefenseSlot.start_time < payload.end_time,
             DefenseSlot.end_time > payload.start_time,
@@ -964,22 +1039,27 @@ async def edit_slot(
 
 @router.delete("/activities/{activity_id}/slots/{slot_id}", status_code=204)
 async def remove_slot(
-    activity_id: UUID,
-    slot_id: UUID,
+    activity_id: int,
+    slot_id: int,
     principal: ScopedAdmin,
     session: Session,
+    version: int | None = None,
 ) -> Response:
     await get_activity_scoped(session, principal, activity_id)
+    await lock_activity(session, activity_id)
     slot = await session.get(DefenseSlot, slot_id)
-    if slot is None or slot.activity_id != activity_id:
+    if slot is None or slot.is_custom or slot.activity_id != activity_id:
         raise APIError(status_code=404, code="slot_not_found", message="答辩时段不存在")
+    if version is not None:
+        check_version(slot.version, version)
+    await require_editable_slot(session, slot)
     await delete_or_conflict(session, slot)
     return Response(status_code=204)
 
 
 @router.get("/activities/{activity_id}/rules", response_model=ActivityRulesRead)
 async def read_rules(
-    activity_id: UUID, principal: ScopedAdmin, session: Session
+    activity_id: int, principal: ScopedAdmin, session: Session
 ) -> ActivityRulesRead:
     activity = await get_activity_scoped(session, principal, activity_id)
     row = await session.scalar(
@@ -997,7 +1077,7 @@ async def read_rules(
 
 @router.put("/activities/{activity_id}/rules", response_model=ActivityRulesRead)
 async def replace_rules(
-    activity_id: UUID,
+    activity_id: int,
     payload: ActivityRulesWrite,
     principal: ScopedAdmin,
     session: Session,
@@ -1007,7 +1087,7 @@ async def replace_rules(
 
 @router.put("/activities/{activity_id}/rooms", response_model=list[RoomRead])
 async def replace_activity_rooms(
-    activity_id: UUID,
+    activity_id: int,
     payload: ActivityRoomsWrite,
     principal: ScopedAdmin,
     session: Session,

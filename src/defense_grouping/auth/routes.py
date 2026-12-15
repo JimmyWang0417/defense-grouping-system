@@ -1,5 +1,4 @@
 from typing import Annotated, cast
-from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy import select
@@ -20,6 +19,7 @@ from defense_grouping.auth.schemas import (
     RefreshRequest,
     ResetPasswordRequest,
     ResetPasswordResponse,
+    TeacherProfileWrite,
     TokenPair,
     UserCreate,
     UserRead,
@@ -27,6 +27,7 @@ from defense_grouping.auth.schemas import (
     UserStatusWrite,
 )
 from defense_grouping.auth.service import (
+    bind_teacher_profile,
     change_password,
     create_user,
     list_users,
@@ -148,7 +149,7 @@ async def create_user_route(
 
 @router.patch("/users/{user_id}/status", response_model=UserRead)
 async def set_user_status_route(
-    user_id: UUID,
+    user_id: int,
     payload: UserStatusWrite,
     _principal: SystemAdmin,
     session: Annotated[AsyncSession, Depends(get_db_session)],
@@ -158,7 +159,7 @@ async def set_user_status_route(
 
 @router.put("/users/{user_id}/roles", response_model=UserRead)
 async def replace_user_roles_route(
-    user_id: UUID,
+    user_id: int,
     payload: UserRolesWrite,
     _principal: SystemAdmin,
     session: Annotated[AsyncSession, Depends(get_db_session)],
@@ -168,10 +169,20 @@ async def replace_user_roles_route(
 
 @router.post("/users/{user_id}/reset-password", response_model=ResetPasswordResponse)
 async def reset_user_password_route(
-    user_id: UUID,
+    user_id: int,
     payload: ResetPasswordRequest,
     _principal: SystemAdmin,
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> ResetPasswordResponse:
     password = await reset_user_password(session, user_id, payload.temporary_password)
     return ResetPasswordResponse(temporary_password=password)
+
+
+@router.put("/users/{user_id}/teacher-profile", response_model=UserRead)
+async def link_teacher_profile(
+    user_id: int,
+    payload: TeacherProfileWrite,
+    _principal: SystemAdmin,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> UserRead:
+    return await bind_teacher_profile(session, user_id, payload.employee_number)

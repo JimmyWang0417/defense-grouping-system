@@ -3,7 +3,6 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
-from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete, func, or_, select, update
@@ -13,6 +12,11 @@ from defense_grouping.api.errors import APIError
 from defense_grouping.auth.permissions import Principal, ensure_department_access
 from defense_grouping.db.base import as_utc
 from defense_grouping.db.types import PersonType
+from defense_grouping.master_data.activity_resources import (
+    require_editable_slot,
+    selected_room_ids,
+    used_room_ids,
+)
 from defense_grouping.master_data.schemas import (
     ActivityCreate,
     ActivityRead,
@@ -52,9 +56,10 @@ from defense_grouping.models.master import (
     Teacher,
     TeacherDirection,
 )
+from defense_grouping.scheduling.reschedule import lock_activity
 
 
-def require_department_scope(principal: Principal, department_id: UUID) -> None:
+def require_department_scope(principal: Principal, department_id: int) -> None:
     try:
         ensure_department_access(principal, department_id)
     except PermissionError as exc:
@@ -65,7 +70,7 @@ def require_department_scope(principal: Principal, department_id: UUID) -> None:
         ) from exc
 
 
-def scoped_department_ids(principal: Principal) -> set[UUID] | None:
+def scoped_department_ids(principal: Principal) -> set[int] | None:
     if Role.SYSTEM_ADMIN in principal.roles:
         return None
     return set(principal.department_ids)
@@ -97,8 +102,8 @@ def interval_fingerprint(*parts: object) -> str:
 
 async def validate_directions(
     session: AsyncSession,
-    department_id: UUID,
-    direction_ids: set[UUID],
+    department_id: int,
+    direction_ids: set[int],
 ) -> None:
     if not direction_ids:
         return
@@ -148,6 +153,7 @@ async def student_read(session: AsyncSession, student: Student) -> StudentRead:
             .order_by(StudentDirection.direction_id)
         )
     )
+    advisor = await session.get(Teacher, student.advisor_id)
     return StudentRead(
         id=student.id,
         student_number=student.student_number,
@@ -157,6 +163,8 @@ async def student_read(session: AsyncSession, student: Student) -> StudentRead:
         grade=student.grade,
         direction_ids=direction_ids,
         advisor_id=student.advisor_id,
+        advisor_number=advisor.employee_number if advisor is not None else "",
+        advisor_name=advisor.name if advisor is not None else "",
         is_active=student.is_active,
         version=student.version,
     )
@@ -311,20 +319,16 @@ async def create_student(
             code="major_department_mismatch",
             message="专业不存在或不属于学生院系",
         )
-    advisor = await session.get(Teacher, payload.advisor_id)
-    if advisor is None or advisor.department_id != payload.department_id:
-        raise APIError(
-            status_code=422,
-            code="advisor_department_mismatch",
-            message="导师不存在或不属于学生院系",
-        )
+    advisor = await resolve_advisor(
+        session, payload.department_id, payload.advisor_id, number_only=payload.number_only
+    )
     await validate_directions(session, payload.department_id, payload.direction_ids)
     student = Student(
         student_number=payload.student_number.strip(),
         name=payload.name.strip(),
         department_id=payload.department_id,
         major_id=payload.major_id,
-        advisor_id=payload.advisor_id,
+        advisor_id=advisor.id,
         grade=payload.grade.strip(),
         is_active=True,
     )
@@ -340,30 +344,77 @@ async def create_student(
     return await student_read(session, student)
 
 
-async def ensure_person_in_department(
+async def find_person_in_department(
     session: AsyncSession,
-    department_id: UUID,
+    department_id: int,
     person_type: PersonType,
-    person_id: UUID,
-) -> None:
-    if person_type is PersonType.TEACHER:
-        teacher = await session.get(Teacher, person_id)
-        matches = teacher is not None and teacher.department_id == department_id
-    else:
-        student = await session.get(Student, person_id)
-        matches = student is not None and student.department_id == department_id
-    if not matches:
+    identifier: int | str,
+    *,
+    number_only: bool = False,
+) -> Teacher | Student:
+    """Keep school numbers exact, including any leading zeroes.
+
+    Older callers can send a numeric primary key as an int or a decimal string.
+    Number-entry forms must opt out of that fallback to avoid misidentification.
+    """
+    model = Teacher if person_type is PersonType.TEACHER else Student
+    person: Teacher | Student | None = None
+    scoped = select(model).where(model.department_id == department_id)
+    if number_only or isinstance(identifier, str):
+        number = (
+            Teacher.employee_number if person_type is PersonType.TEACHER else Student.student_number
+        )
+        person = await session.scalar(scoped.where(number == str(identifier).strip()))
+    if person is None and not number_only:
+        key = str(identifier)
+        if (
+            key.isdecimal()
+            and len(key) <= 10
+            and not key.startswith("0")
+            and int(key) <= 2147483647
+        ):
+            person = await session.scalar(scoped.where(model.id == int(key)))
+    if person is None:
         raise APIError(
             status_code=422,
             code="person_department_mismatch",
             message="人员不存在或不属于指定院系",
+            fields={"person_id": "请核对院系和工号或学号"},
         )
+    return person
+
+
+async def resolve_advisor(
+    session: AsyncSession, department_id: int, identifier: int | str, *, number_only: bool = False
+) -> Teacher:
+    try:
+        person = await find_person_in_department(
+            session, department_id, PersonType.TEACHER, identifier, number_only=number_only
+        )
+    except APIError as error:
+        raise APIError(
+            status_code=422,
+            code="advisor_department_mismatch",
+            message="导师不存在或不属于学生院系",
+            fields={"advisor_id": "请核对导师工号"},
+        ) from error
+    assert isinstance(person, Teacher)
+    return person
+
+
+async def ensure_person_in_department(
+    session: AsyncSession,
+    department_id: int,
+    person_type: PersonType,
+    person_id: int,
+) -> None:
+    await find_person_in_department(session, department_id, person_type, person_id)
 
 
 @dataclass(frozen=True)
 class AvailabilityBlock:
     code: str
-    source_id: UUID
+    source_id: int
     message: str
 
 
@@ -380,12 +431,12 @@ class AvailabilityService:
     async def for_interval(
         self,
         person_type: PersonType | str,
-        person_id: UUID | str,
+        person_id: int | str,
         starts_at: datetime,
         ends_at: datetime,
     ) -> AvailabilityResult:
         normalized_type = PersonType(person_type)
-        normalized_id = UUID(str(person_id))
+        normalized_id = int(str(person_id))
         start = normalized_utc(starts_at)
         end = normalized_utc(ends_at)
         occupancies = (
@@ -424,10 +475,10 @@ class AvailabilityService:
     async def is_available(
         self,
         person_type: PersonType | str,
-        person_id: UUID | str,
-        slot_id: UUID | str,
+        person_id: int | str,
+        slot_id: int | str,
     ) -> AvailabilityResult:
-        slot = await self.session.get(DefenseSlot, UUID(str(slot_id)))
+        slot = await self.session.get(DefenseSlot, int(str(slot_id)))
         if slot is None:
             raise APIError(status_code=404, code="slot_not_found", message="答辩时段不存在")
         timezone = ZoneInfo("Asia/Shanghai")
@@ -457,7 +508,7 @@ async def create_activity(
 async def get_activity_scoped(
     session: AsyncSession,
     principal: Principal,
-    activity_id: UUID,
+    activity_id: int,
 ) -> DefenseActivity:
     activity = await session.get(DefenseActivity, activity_id)
     if activity is None:
@@ -469,27 +520,43 @@ async def get_activity_scoped(
 async def create_slot(
     session: AsyncSession,
     principal: Principal,
-    activity_id: UUID,
+    activity_id: int,
     payload: SlotWrite,
 ) -> SlotRead:
     await get_activity_scoped(session, principal, activity_id)
+    await lock_activity(session, activity_id)
     overlap = await session.scalar(
         select(DefenseSlot.id).where(
             DefenseSlot.activity_id == activity_id,
             DefenseSlot.slot_date == payload.date,
+            DefenseSlot.is_custom.is_(False),
             DefenseSlot.start_time < payload.end_time,
             DefenseSlot.end_time > payload.start_time,
         )
     )
     if overlap is not None:
         raise APIError(status_code=409, code="slot_overlap", message="答辩时段发生重叠")
-    slot = DefenseSlot(
+    existing = await session.scalar(
+        select(DefenseSlot).where(
+            DefenseSlot.activity_id == activity_id,
+            DefenseSlot.slot_date == payload.date,
+            DefenseSlot.start_time == payload.start_time,
+            DefenseSlot.end_time == payload.end_time,
+            DefenseSlot.is_custom.is_(True),
+        )
+    )
+    slot = existing or DefenseSlot(
         activity_id=activity_id,
         slot_date=payload.date,
         start_time=payload.start_time,
         end_time=payload.end_time,
         max_groups=payload.max_groups,
     )
+    if existing:
+        await require_editable_slot(session, existing)
+        slot.is_custom = False
+        slot.max_groups = payload.max_groups
+        slot.version += 1
     session.add(slot)
     await session.commit()
     return SlotRead(
@@ -534,7 +601,7 @@ def rules_read(rules: ActivityRuleSet) -> ActivityRulesRead:
 async def write_rules(
     session: AsyncSession,
     principal: Principal,
-    activity_id: UUID,
+    activity_id: int,
     payload: ActivityRulesWrite,
 ) -> ActivityRulesRead:
     activity = await get_activity_scoped(session, principal, activity_id)
@@ -575,10 +642,11 @@ async def write_rules(
 async def set_activity_rooms(
     session: AsyncSession,
     principal: Principal,
-    activity_id: UUID,
+    activity_id: int,
     payload: ActivityRoomsWrite,
 ) -> list[RoomRead]:
     activity = await get_activity_scoped(session, principal, activity_id)
+    await lock_activity(session, activity_id)
     rooms = (
         list(await session.scalars(select(Room).where(Room.id.in_(payload.room_ids))))
         if payload.room_ids
@@ -592,8 +660,29 @@ async def set_activity_rooms(
             code="room_department_mismatch",
             message="教室不存在或不属于活动院系",
         )
-    await session.execute(delete(ActivityRoom).where(ActivityRoom.activity_id == activity_id))
-    session.add_all([ActivityRoom(activity_id=activity_id, room_id=room.id) for room in rooms])
+    current = await selected_room_ids(session, activity_id)
+    if payload.expected_room_ids is not None and current != payload.expected_room_ids:
+        raise APIError(
+            status_code=409,
+            code="optimistic_lock_conflict",
+            message="其他人已改过教室，请刷新后重新勾选。",
+        )
+    removed = current - payload.room_ids
+    if removed and removed & await used_room_ids(session, activity_id):
+        raise APIError(
+            status_code=409,
+            code="room_in_use",
+            message="已有方案使用所选教室，不能取消。请到「方案管理」通过「调整时间」另存草稿。",
+        )
+    if removed:
+        await session.execute(
+            delete(ActivityRoom).where(
+                ActivityRoom.activity_id == activity_id, ActivityRoom.room_id.in_(removed)
+            )
+        )
+    session.add_all(
+        [ActivityRoom(activity_id=activity_id, room_id=key) for key in payload.room_ids - current]
+    )
     await session.commit()
     return [RoomRead.model_validate(room) for room in rooms]
 
@@ -615,8 +704,8 @@ class ActivityService:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    async def snapshot(self, activity_id: UUID | str) -> ActivitySnapshot:
-        normalized_id = UUID(str(activity_id))
+    async def snapshot(self, activity_id: int | str) -> ActivitySnapshot:
+        normalized_id = int(str(activity_id))
         activity = await self.session.get(DefenseActivity, normalized_id)
         if activity is None:
             raise APIError(status_code=404, code="activity_not_found", message="答辩活动不存在")
@@ -639,7 +728,7 @@ class ActivityService:
         slots = (
             await self.session.scalars(
                 select(DefenseSlot)
-                .where(DefenseSlot.activity_id == normalized_id)
+                .where(DefenseSlot.activity_id == normalized_id, DefenseSlot.is_custom.is_(False))
                 .order_by(DefenseSlot.slot_date, DefenseSlot.start_time)
             )
         ).all()

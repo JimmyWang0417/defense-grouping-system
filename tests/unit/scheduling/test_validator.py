@@ -116,3 +116,23 @@ def test_property_mutations_of_valid_assignments_are_detected(
 
 def expected_code(data, solution, code: str) -> bool:
     return code in violation_codes(data, solution)
+
+
+def test_actual_intervals_detect_room_teacher_and_capacity_conflicts(simple_input, valid_solution):
+    from datetime import UTC, datetime
+
+    first = valid_solution.groups[0]
+    other = replace(first, id="second", slot_id="custom", student_ids=())
+    solution = replace(valid_solution, groups=(first, other))
+
+    def at(hour, minute=0):
+        return datetime(2026, 12, 21, hour, minute, tzinfo=UTC)
+
+    standard = replace(simple_input.slots[0], starts_at=at(8), ends_at=at(10))
+    manual = replace(standard, id="custom", is_custom=True, starts_at=at(9, 59), ends_at=at(11))
+    expected = {"teacher_double_booked", "room_double_booked", "slot_group_limit_exceeded"}
+    assert expected <= violation_codes(replace(simple_input, slots=(standard, manual)), solution)
+    adjacent = replace(manual, starts_at=at(10))
+    assert not expected.intersection(
+        violation_codes(replace(simple_input, slots=(standard, adjacent)), solution)
+    )

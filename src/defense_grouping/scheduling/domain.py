@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from datetime import datetime
 from math import ceil
 
 
@@ -24,6 +25,9 @@ class SlotSupply:
     id: str
     max_groups: int
     sequence: int = 0
+    starts_at: datetime | None = None
+    ends_at: datetime | None = None
+    is_custom: bool = False
 
 
 @dataclass(frozen=True)

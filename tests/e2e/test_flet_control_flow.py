@@ -42,7 +42,8 @@ class SavingFilePicker:
 
 async def invoke(handler: Callable[..., Any] | None) -> None:
     assert handler is not None
-    result = handler()
+    # Match Flet's dispatch rule, including keyword-only parameters.
+    result = handler(object()) if inspect.signature(handler).parameters else handler()
     if inspect.isawaitable(result):
         await result
 
