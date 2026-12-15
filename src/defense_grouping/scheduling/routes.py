@@ -1,5 +1,4 @@
 from typing import Annotated, cast
-from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Request
 from sqlalchemy import select
@@ -10,11 +9,22 @@ from defense_grouping.auth.permissions import Principal, require_roles
 from defense_grouping.models.defense import SchedulePlan
 from defense_grouping.models.identity import Role
 from defense_grouping.scheduling.executor import TaskExecutor
+from defense_grouping.scheduling.reschedule import (
+    create_reschedule_request,
+    list_reschedule_requests,
+    reschedule_options,
+    review_reschedule_request,
+)
 from defense_grouping.scheduling.schemas import (
     ConfirmationRead,
     GroupAdjustment,
     PlanComparison,
     PlanRead,
+    PlanSummary,
+    RescheduleCreate,
+    RescheduleRead,
+    RescheduleReview,
+    ResourceOption,
     ScheduleJobCreate,
     ScheduleJobRead,
     TeacherScheduleItem,
@@ -33,6 +43,7 @@ from defense_grouping.scheduling.service import (
     job_read,
     plan_read,
     publish_plan,
+    start_reschedule,
     teacher_schedule,
     validate_plan,
 )
@@ -44,6 +55,7 @@ ScopedAdmin = Annotated[
     Depends(require_roles(Role.SYSTEM_ADMIN, Role.ACADEMIC_ADMIN)),
 ]
 TeacherPrincipal = Annotated[Principal, Depends(require_roles(Role.TEACHER))]
+AcademicPrincipal = Annotated[Principal, Depends(require_roles(Role.ACADEMIC_ADMIN))]
 Session = Annotated[AsyncSession, Depends(get_db_session)]
 IdempotencyKey = Annotated[
     str,
@@ -57,7 +69,7 @@ IdempotencyKey = Annotated[
     status_code=202,
 )
 async def create_job(
-    activity_id: UUID,
+    activity_id: int,
     payload: ScheduleJobCreate,
     request: Request,
     idempotency_key: IdempotencyKey,
@@ -78,7 +90,7 @@ async def create_job(
 
 @router.get("/schedule-jobs/{job_id}", response_model=ScheduleJobRead)
 async def read_job(
-    job_id: UUID,
+    job_id: int,
     principal: ScopedAdmin,
     session: Session,
 ) -> ScheduleJobRead:
@@ -87,7 +99,7 @@ async def read_job(
 
 @router.delete("/schedule-jobs/{job_id}", response_model=ScheduleJobRead)
 async def cancel_job(
-    job_id: UUID,
+    job_id: int,
     request: Request,
     principal: ScopedAdmin,
     session: Session,
@@ -98,12 +110,13 @@ async def cancel_job(
     return job_read(job)
 
 
-@router.get("/activities/{activity_id}/plans", response_model=list[PlanRead])
+@router.get("/activities/{activity_id}/plans", response_model=list[PlanRead] | list[PlanSummary])
 async def list_plans(
-    activity_id: UUID,
+    activity_id: int,
     principal: ScopedAdmin,
     session: Session,
-) -> list[PlanRead]:
+    summary: bool = False,
+) -> list[PlanRead] | list[PlanSummary]:
     await get_activity_scoped(session, principal, activity_id)
     plans = list(
         await session.scalars(
@@ -112,12 +125,14 @@ async def list_plans(
             .order_by(SchedulePlan.version_number.desc())
         )
     )
+    if summary:
+        return [PlanSummary.model_validate(plan) for plan in plans]
     return [await plan_read(session, plan) for plan in plans]
 
 
 @router.get("/plans/{plan_id}", response_model=PlanRead)
 async def read_plan(
-    plan_id: UUID,
+    plan_id: int,
     principal: ScopedAdmin,
     session: Session,
 ) -> PlanRead:
@@ -126,7 +141,7 @@ async def read_plan(
 
 @router.post("/plans/{plan_id}/copy", response_model=PlanRead, status_code=201)
 async def duplicate_plan(
-    plan_id: UUID,
+    plan_id: int,
     principal: ScopedAdmin,
     session: Session,
 ) -> PlanRead:
@@ -136,8 +151,8 @@ async def duplicate_plan(
 
 @router.get("/plans/{plan_id}/compare/{other_plan_id}", response_model=PlanComparison)
 async def compare_plan_versions(
-    plan_id: UUID,
-    other_plan_id: UUID,
+    plan_id: int,
+    other_plan_id: int,
     principal: ScopedAdmin,
     session: Session,
 ) -> PlanComparison:
@@ -148,19 +163,23 @@ async def compare_plan_versions(
 
 @router.patch("/plans/{plan_id}/groups/{group_id}", response_model=PlanRead)
 async def edit_group(
-    plan_id: UUID,
-    group_id: UUID,
+    plan_id: int,
+    group_id: int,
     payload: GroupAdjustment,
+    request: Request,
     principal: ScopedAdmin,
     session: Session,
 ) -> PlanRead:
     plan = await get_plan_scoped(session, principal, plan_id)
-    return await plan_read(session, await adjust_group(session, plan, group_id, payload))
+    return await plan_read(
+        session,
+        await adjust_group(session, plan, group_id, payload, principal, request.state.request_id),
+    )
 
 
 @router.post("/plans/{plan_id}/validate", response_model=PlanRead)
 async def revalidate_plan(
-    plan_id: UUID,
+    plan_id: int,
     principal: ScopedAdmin,
     session: Session,
 ) -> PlanRead:
@@ -170,7 +189,7 @@ async def revalidate_plan(
 
 @router.post("/plans/{plan_id}/publish", response_model=PlanRead)
 async def publish_plan_version(
-    plan_id: UUID,
+    plan_id: int,
     request: Request,
     principal: ScopedAdmin,
     session: Session,
@@ -183,7 +202,7 @@ async def publish_plan_version(
 @router.post("/plans/{plan_id}/withdraw", response_model=PlanRead)
 @router.post("/plans/{plan_id}/archive", response_model=PlanRead)
 async def withdraw_plan_version(
-    plan_id: UUID,
+    plan_id: int,
     request: Request,
     principal: ScopedAdmin,
     session: Session,
@@ -206,8 +225,68 @@ async def read_teacher_schedule(
     response_model=ConfirmationRead,
 )
 async def confirm_assignment(
-    panel_assignment_id: UUID,
+    panel_assignment_id: int,
     principal: TeacherPrincipal,
     session: Session,
 ) -> ConfirmationRead:
     return await confirm_teacher_assignment(session, principal, panel_assignment_id)
+
+
+@router.get(
+    "/teacher/assignments/{assignment_id}/reschedule-options", response_model=list[ResourceOption]
+)
+async def read_reschedule_options(
+    assignment_id: int, principal: TeacherPrincipal, session: Session
+) -> list[ResourceOption]:
+    return await reschedule_options(session, principal, assignment_id)
+
+
+@router.post(
+    "/teacher/assignments/{assignment_id}/reschedule-requests",
+    response_model=RescheduleRead,
+    status_code=201,
+)
+async def submit_reschedule(
+    assignment_id: int,
+    payload: RescheduleCreate,
+    request: Request,
+    principal: TeacherPrincipal,
+    session: Session,
+) -> RescheduleRead:
+    return await create_reschedule_request(
+        session, principal, assignment_id, payload, request.state.request_id
+    )
+
+
+@router.get("/teacher/reschedule-requests", response_model=list[RescheduleRead])
+async def teacher_reschedules(
+    principal: TeacherPrincipal, session: Session
+) -> list[RescheduleRead]:
+    return await list_reschedule_requests(session, principal, own=True)
+
+
+@router.get("/reschedule-requests", response_model=list[RescheduleRead])
+async def academic_reschedules(
+    principal: AcademicPrincipal, session: Session
+) -> list[RescheduleRead]:
+    return await list_reschedule_requests(session, principal, own=False)
+
+
+@router.post("/reschedule-requests/{item_id}/review", response_model=RescheduleRead)
+async def review_reschedule(
+    item_id: int,
+    payload: RescheduleReview,
+    request: Request,
+    principal: AcademicPrincipal,
+    session: Session,
+) -> RescheduleRead:
+    return await review_reschedule_request(
+        session, principal, item_id, payload, request.state.request_id
+    )
+
+
+@router.post("/reschedule-requests/{item_id}/draft", response_model=RescheduleRead)
+async def draft_from_reschedule(
+    item_id: int, request: Request, principal: AcademicPrincipal, session: Session
+) -> RescheduleRead:
+    return await start_reschedule(session, principal, item_id, request.state.request_id)

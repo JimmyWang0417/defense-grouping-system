@@ -1,7 +1,6 @@
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Annotated, Any, cast
-from uuid import UUID
 
 from fastapi import Depends, Request
 from sqlalchemy import select
@@ -42,7 +41,7 @@ async def get_auth_context(
         )
     try:
         claims = decode_access_token(token, request.app.state.settings.jwt_secret)
-        user_id = UUID(claims["sub"])
+        user_id = int(claims["sub"])
     except (InvalidTokenError, ValueError, TypeError, KeyError) as exc:
         raise APIError(
             status_code=401,

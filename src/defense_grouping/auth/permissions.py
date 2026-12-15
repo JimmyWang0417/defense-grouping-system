@@ -1,7 +1,6 @@
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import Annotated, Any
-from uuid import UUID
 
 from fastapi import Depends
 
@@ -11,12 +10,12 @@ from defense_grouping.models.identity import Role
 
 @dataclass(frozen=True)
 class Principal:
-    user_id: UUID
+    user_id: int
     roles: frozenset[Role]
-    department_ids: frozenset[UUID]
+    department_ids: frozenset[int]
 
 
-def ensure_department_access(principal: Principal, department_id: UUID) -> None:
+def ensure_department_access(principal: Principal, department_id: int) -> None:
     if Role.SYSTEM_ADMIN not in principal.roles and department_id not in principal.department_ids:
         raise PermissionError("department_scope_denied")
 

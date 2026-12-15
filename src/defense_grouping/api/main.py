@@ -1,7 +1,6 @@
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from uuid import UUID
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -57,10 +56,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response = await call_next(request)
         if request.method not in {"POST", "PUT", "PATCH", "DELETE"} or response.status_code >= 400:
             return response
-        object_id: UUID | None = None
+        object_id: int | None = None
         for raw_value in request.path_params.values():
             try:
-                object_id = UUID(str(raw_value))
+                object_id = int(str(raw_value))
                 break
             except ValueError:
                 continue

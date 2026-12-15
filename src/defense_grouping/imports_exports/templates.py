@@ -8,6 +8,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
+from defense_grouping.imports_exports.record_workbook import SHEETS, WINDOWS, edit_values
 from defense_grouping.imports_exports.schemas import ImportKind
 
 
@@ -26,7 +27,7 @@ TEMPLATES: dict[ImportKind, TemplateDefinition] = {
         "学生信息.xlsx",
         "学生信息",
         ("学号", "姓名", "院系", "专业", "年级", "专业方向", "导师工号"),
-        ("S2026001", "李明", "软件学院", "软件工程", "2022", "人工智能", "T001"),
+        ("20230001", "李明", "软件学院", "软件工程", "2022", "人工智能", "1001"),
         (
             "唯一学号",
             "姓名",
@@ -42,7 +43,7 @@ TEMPLATES: dict[ImportKind, TemplateDefinition] = {
         "教师信息.xlsx",
         "教师信息",
         ("工号", "姓名", "院系", "职称", "专业方向", "工作量上限"),
-        ("T001", "王老师", "软件学院", "副教授", "人工智能", 8),
+        ("1001", "王老师", "软件学院", "副教授", "人工智能", 8),
         ("唯一工号", "姓名", "院系全称", "职称名称", "多个方向用顿号分隔", "最多答辩组数"),
         frozenset({"工号"}),
     ),
@@ -50,15 +51,22 @@ TEMPLATES: dict[ImportKind, TemplateDefinition] = {
         "课程占用.xlsx",
         "课程占用",
         ("人员编号", "人员类型", "日期或教学周", "星期", "开始节次", "结束节次"),
-        ("T001", "教师", "2026-10-12", 1, 1, 2),
-        ("工号或学号", "教师/学生", "YYYY-MM-DD 或 学期代码-第N周", "1-7", "起始节次", "结束节次"),
+        ("1001", "教师", "2026-10-12", 1, 1, 2),
+        (
+            "工号或学号",
+            "教师/学生",
+            "日期或学期编号-第N周，如 202601-第16周",
+            "星期一至星期日填 1 到 7",
+            "按本院学期节次表填写",
+            "学期未设节次表时沿用原有 12 节课时间",
+        ),
         frozenset({"人员编号"}),
     ),
     ImportKind.LEAVE: TemplateDefinition(
         "请假记录.xlsx",
         "请假记录",
         ("人员编号", "人员类型", "开始时间", "结束时间", "原因"),
-        ("T001", "教师", "2026-10-12 08:00", "2026-10-12 12:00", "参加会议"),
+        ("1001", "教师", "2026-10-12 08:00", "2026-10-12 12:00", "参加会议"),
         ("工号或学号", "教师/学生", "北京时间", "北京时间", "请假原因"),
         frozenset({"人员编号"}),
     ),
@@ -92,6 +100,7 @@ class ParsedRow:
 class ParseResult:
     rows: tuple[ParsedRow, ...]
     structural_errors: tuple[tuple[int, str, str, str], ...]
+    editing: bool = False
 
 
 def generate_template(kind: ImportKind) -> bytes:
@@ -109,7 +118,11 @@ def generate_template(kind: ImportKind) -> bytes:
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = f"A1:{get_column_letter(len(definition.headers))}1"
     for index, header in enumerate(definition.headers, start=1):
-        sheet.column_dimensions[get_column_letter(index)].width = max(14, len(header) * 2 + 4)
+        dimension = sheet.column_dimensions[get_column_letter(index)]
+        dimension.width = max(14, len(header) * 2 + 4)
+        if header in {"工号", "学号", "导师工号", "人员编号"}:
+            # Preserve leading zeroes when staff type numeric identifiers into Excel.
+            dimension.number_format = "@"
 
     instructions = workbook.create_sheet("填写说明")
     instructions.append(("字段", "说明", "示例"))
@@ -132,8 +145,44 @@ def parse_workbook(path: Path, kind: ImportKind) -> ParseResult:
     allowed_sheets = {definition.sheet_name, "填写说明"}
     errors: list[tuple[int, str, str, str]] = []
     unknown_sheets = set(workbook.sheetnames) - allowed_sheets
+    if {"分组总表", "学生安排", "方案信息"}.issubset(workbook.sheetnames):
+        message = (
+            "这是已导出的答辩方案。要修改排程，请到「方案管理」选择原发布版，点击「上传修改版」。"
+            f"请点击「下载模板」，填写「{definition.sheet_name}」工作表后重新上传。"
+        )
+        return ParseResult((), ((1, "", "exported_plan", message),))
+    edit = SHEETS[kind]
+    if edit.name in workbook.sheetnames:
+        specs = [edit]
+        if kind == ImportKind.ROOM and WINDOWS.name in workbook.sheetnames:
+            specs.append(WINDOWS)
+        if set(workbook.sheetnames) - {"填写说明", *(s.name for s in specs)}:
+            return ParseResult(
+                (), ((1, "", "unknown_sheet", "修改表含额外工作表，请保留原始工作表。"),)
+            )
+        updates: list[ParsedRow] = []
+        for spec in specs:
+            lines, problems = edit_values(workbook[spec.name], spec)
+            errors.extend(problems)
+            updates.extend(ParsedRow(spec.name, i, v) for i, v in lines)
+        if not updates and not errors:
+            errors.append((2, "", "empty_data", "没有要核对的记录，请保留需要修改的行。"))
+        return ParseResult(tuple(updates), tuple(errors), editing=True)
     if definition.sheet_name not in workbook.sheetnames:
-        return ParseResult((), ((1, "", "wrong_sheet", f"缺少工作表：{definition.sheet_name}"),))
+        detected = next(
+            (
+                item.sheet_name
+                for item in TEMPLATES.values()
+                if item.sheet_name in workbook.sheetnames
+            ),
+            None,
+        )
+        message = (
+            f"检测到「{detected}」工作表，请切换模板类型，或上传「{definition.sheet_name}」模板。"
+            if detected
+            else f"缺少「{definition.sheet_name}」工作表，请下载当前模板并保留原表名、表头。"
+        )
+        return ParseResult((), ((1, "", "wrong_sheet", message),))
     if unknown_sheets:
         errors.append(
             (1, "", "unknown_sheet", f"存在未知工作表：{'、'.join(sorted(unknown_sheets))}")
@@ -162,4 +211,6 @@ def parse_workbook(path: Path, kind: ImportKind) -> ParseResult:
             value = cell.value
             values[header] = value.strip() if isinstance(value, str) else value
         rows.append(ParsedRow(definition.sheet_name, row_number, values))
+    if not rows and not errors:
+        errors.append((2, "", "empty_data", "模板中没有数据，请从第 2 行开始填写后再上传。"))
     return ParseResult(tuple(rows), tuple(errors))

@@ -1,6 +1,5 @@
 from datetime import datetime
 from typing import Annotated
-from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import func, select
@@ -9,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from defense_grouping.api.dependencies import get_db_session
 from defense_grouping.auth.permissions import Principal, require_roles
 from defense_grouping.governance.approval_service import (
+    can_approve_exceptions,
     decide_exception,
     get_exception_scoped,
     request_exception,
@@ -17,13 +17,14 @@ from defense_grouping.governance.approval_service import (
 from defense_grouping.governance.schemas import (
     AuditPage,
     AuditRead,
+    ExceptionListItem,
     ExceptionRead,
     ExceptionRequest,
 )
 from defense_grouping.master_data.service import require_department_scope
 from defense_grouping.models.defense import DefenseActivity
 from defense_grouping.models.governance import ApprovalStatus, AuditLog, ConstraintException
-from defense_grouping.models.identity import Role
+from defense_grouping.models.identity import Role, User
 
 router = APIRouter(prefix="/api/v1")
 
@@ -47,12 +48,12 @@ async def create_exception(
     )
 
 
-@router.get("/exceptions", response_model=list[ExceptionRead])
+@router.get("/exceptions", response_model=list[ExceptionListItem])
 async def list_exceptions(
-    activity_id: UUID,
+    activity_id: int,
     principal: ScopedAdmin,
     session: Session,
-) -> list[ExceptionRead]:
+) -> list[ExceptionListItem]:
     activity = await session.get(DefenseActivity, activity_id)
     if activity is None:
         return []
@@ -64,12 +65,34 @@ async def list_exceptions(
             .order_by(ConstraintException.created_at.desc())
         )
     )
-    return [ExceptionRead.model_validate(item) for item in rows]
+    if not rows:
+        return []
+    can_approve = await can_approve_exceptions(session, principal, activity.department_id)
+    requesters = dict(
+        (
+            await session.execute(
+                select(User.id, User.username).where(
+                    User.id.in_(item.requester_id for item in rows)
+                )
+            )
+        )
+        .tuples()
+        .all()
+    )
+    return [
+        ExceptionListItem.model_validate(item).model_copy(
+            update={
+                "requester_name": requesters.get(item.requester_id),
+                "can_approve_exceptions": can_approve,
+            }
+        )
+        for item in rows
+    ]
 
 
 @router.post("/exceptions/{exception_id}/approve", response_model=ExceptionRead)
 async def approve_exception(
-    exception_id: UUID,
+    exception_id: int,
     request: Request,
     principal: ScopedAdmin,
     session: Session,
@@ -88,7 +111,7 @@ async def approve_exception(
 
 @router.post("/exceptions/{exception_id}/reject", response_model=ExceptionRead)
 async def reject_exception(
-    exception_id: UUID,
+    exception_id: int,
     request: Request,
     principal: ScopedAdmin,
     session: Session,
@@ -107,7 +130,7 @@ async def reject_exception(
 
 @router.post("/exceptions/{exception_id}/revoke", response_model=ExceptionRead)
 async def revoke_exception_route(
-    exception_id: UUID,
+    exception_id: int,
     request: Request,
     principal: ScopedAdmin,
     session: Session,
@@ -124,10 +147,10 @@ async def audit_logs(
     session: Session,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=200)] = 50,
-    actor_id: UUID | None = None,
+    actor_id: int | None = None,
     action: str | None = None,
     object_type: str | None = None,
-    object_id: UUID | None = None,
+    object_id: int | None = None,
     created_from: datetime | None = None,
     created_to: datetime | None = None,
     request_id: str | None = None,
@@ -158,8 +181,24 @@ async def audit_logs(
             .limit(page_size)
         )
     )
+    actors = dict(
+        (
+            await session.execute(
+                select(User.id, User.username).where(
+                    User.id.in_(item.actor_id for item in rows if item.actor_id)
+                )
+            )
+        )
+        .tuples()
+        .all()
+    )
     return AuditPage(
-        items=[AuditRead.model_validate(item) for item in rows],
+        items=[
+            AuditRead.model_validate(item).model_copy(
+                update={"actor_name": actors.get(item.actor_id) if item.actor_id else None}
+            )
+            for item in rows
+        ],
         page=page,
         page_size=page_size,
         total=total,

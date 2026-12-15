@@ -29,7 +29,7 @@ def test_client_package_does_not_import_database_modules() -> None:
     assert "defense_grouping.models" not in source
 
 
-def test_teacher_navigation_is_read_only() -> None:
+def test_teacher_navigation_only_exposes_their_dashboard_and_schedule() -> None:
     items = navigation_for({"teacher"})
     assert [item.route for item in items] == ["/dashboard", "/my-schedule"]
 
@@ -45,6 +45,7 @@ def test_academic_admin_navigation_contains_workflows_but_not_system_admin() -> 
         "/scheduling",
         "/plans",
         "/approvals",
+        "/reschedule-requests",
     ]
     assert "/system" not in routes
     assert "/audit" not in routes

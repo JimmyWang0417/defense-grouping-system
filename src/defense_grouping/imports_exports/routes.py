@@ -3,7 +3,7 @@ import hashlib
 from pathlib import Path
 from typing import Annotated, cast
 from urllib.parse import quote
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,6 +20,8 @@ from defense_grouping.imports_exports.import_service import (
     preview_from_batch,
     run_preflight,
 )
+from defense_grouping.imports_exports.plan_edits import PlanEditResult, edit_plan_workbook
+from defense_grouping.imports_exports.record_workbook import export_records
 from defense_grouping.imports_exports.schemas import (
     ImportKind,
     ImportPreview,
@@ -45,7 +47,7 @@ def get_import_writer() -> ImportWriter:
     return DefaultImportWriter()
 
 
-def resolve_department(principal: Principal, requested: UUID | None) -> UUID:
+def resolve_department(principal: Principal, requested: int | None) -> int:
     if requested is not None:
         require_department_scope(principal, requested)
         return requested
@@ -56,6 +58,23 @@ def resolve_department(principal: Principal, requested: UUID | None) -> UUID:
         code="department_required",
         message="必须明确指定导入院系",
         fields={"department_id": "系统管理员或多院系账号必须指定院系"},
+    )
+
+
+@router.get("/records/{kind}")
+async def download_records(
+    kind: ImportKind,
+    principal: ScopedAdmin,
+    session: Session,
+    department_id: Annotated[int | None, Query()] = None,
+) -> Response:
+    department = resolve_department(principal, department_id)
+    content = await export_records(session, department, kind)
+    filename = quote(f"修改{TEMPLATES[kind].filename}")
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
     )
 
 
@@ -70,19 +89,7 @@ async def download_template(kind: ImportKind, _principal: ScopedAdmin) -> Respon
     )
 
 
-@router.post(
-    "/{kind}/preflight",
-    response_model=ImportPreview,
-    status_code=status.HTTP_202_ACCEPTED,
-)
-async def start_preflight(
-    kind: ImportKind,
-    request: Request,
-    principal: ScopedAdmin,
-    session: Session,
-    file: Annotated[UploadFile, File()],
-    department_id: Annotated[UUID | None, Query()] = None,
-) -> ImportPreview:
+async def _read_upload(file: UploadFile) -> bytes:
     original_name = file.filename or "upload.xlsx"
     if Path(original_name).suffix.casefold() != ".xlsx":
         raise APIError(
@@ -95,16 +102,32 @@ async def start_preflight(
         raise APIError(status_code=413, code="workbook_too_large", message="文件不能超过 20 MiB")
     if not content:
         raise APIError(status_code=422, code="empty_workbook", message="上传文件为空")
+    return content
 
+
+@router.post(
+    "/{kind}/preflight",
+    response_model=ImportPreview,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def start_preflight(
+    kind: ImportKind,
+    request: Request,
+    principal: ScopedAdmin,
+    session: Session,
+    file: Annotated[UploadFile, File()],
+    department_id: Annotated[int | None, Query()] = None,
+) -> ImportPreview:
+    content = await _read_upload(file)
+    original_name = file.filename or "upload.xlsx"
     active_department = resolve_department(principal, department_id)
-    batch_id = uuid4()
+    file_token = uuid4()
     storage_root = Path(request.app.state.settings.storage_dir)
     target_directory = storage_root / "uploads" / "imports"
     target_directory.mkdir(parents=True, exist_ok=True)
-    target = target_directory / f"{batch_id}.xlsx"
+    target = target_directory / f"{file_token}.xlsx"
     target.write_bytes(content)
     batch = ImportBatch(
-        id=batch_id,
         department_id=active_department,
         template_kind=kind.value,
         status=ImportStatus.PENDING,
@@ -130,7 +153,7 @@ async def start_preflight(
 
 
 @router.get("/{batch_id}", response_model=ImportPreview)
-async def get_preview(batch_id: UUID, principal: ScopedAdmin, session: Session) -> ImportPreview:
+async def get_preview(batch_id: int, principal: ScopedAdmin, session: Session) -> ImportPreview:
     batch = await session.get(ImportBatch, batch_id)
     if batch is None:
         raise APIError(status_code=404, code="import_batch_not_found", message="导入批次不存在")
@@ -140,7 +163,7 @@ async def get_preview(batch_id: UUID, principal: ScopedAdmin, session: Session) 
 
 @router.post("/{batch_id}/confirm", response_model=ImportResult)
 async def confirm_preview(
-    batch_id: UUID,
+    batch_id: int,
     request: Request,
     principal: ScopedAdmin,
     session: Session,
@@ -162,7 +185,7 @@ async def confirm_preview(
 
 @export_router.get("/plans/{plan_id}/export")
 async def export_plan(
-    plan_id: UUID,
+    plan_id: int,
     principal: ScopedAdmin,
     session: Session,
 ) -> Response:
@@ -173,4 +196,40 @@ async def export_plan(
         content=content,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+    )
+
+
+@export_router.post("/plans/{plan_id}/excel/preview")
+async def preview_plan_edits(
+    plan_id: int,
+    request: Request,
+    principal: ScopedAdmin,
+    session: Session,
+    file: Annotated[UploadFile, File()],
+) -> PlanEditResult:
+    return await edit_plan_workbook(
+        session,
+        principal,
+        plan_id,
+        await _read_upload(file),
+        confirm=False,
+        request_id=request.state.request_id,
+    )
+
+
+@export_router.post("/plans/{plan_id}/excel/confirm")
+async def confirm_plan_edits(
+    plan_id: int,
+    request: Request,
+    principal: ScopedAdmin,
+    session: Session,
+    file: Annotated[UploadFile, File()],
+) -> PlanEditResult:
+    return await edit_plan_workbook(
+        session,
+        principal,
+        plan_id,
+        await _read_upload(file),
+        confirm=True,
+        request_id=request.state.request_id,
     )

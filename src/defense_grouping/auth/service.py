@@ -1,8 +1,8 @@
 import secrets
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
 
 from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from defense_grouping.api.errors import APIError
@@ -23,6 +23,7 @@ from defense_grouping.auth.security import (
 from defense_grouping.config import Settings
 from defense_grouping.db.base import as_utc
 from defense_grouping.models.identity import RefreshToken, Role, RoleAssignment, User
+from defense_grouping.models.master import Teacher
 
 _DUMMY_PASSWORD_HASH = hash_password("Timing Protection Password 2026")
 
@@ -32,7 +33,7 @@ def normalize_username(username: str) -> str:
 
 
 def validate_role_assignments(assignments: list[RoleAssignmentWrite]) -> None:
-    seen: set[tuple[Role, UUID | None]] = set()
+    seen: set[tuple[Role, int | None]] = set()
     for assignment in assignments:
         if assignment.role is Role.SYSTEM_ADMIN and assignment.department_id is not None:
             raise APIError(
@@ -211,7 +212,7 @@ async def change_password(
 
 async def _role_writes_for_user(
     session: AsyncSession,
-    user_id: UUID,
+    user_id: int,
 ) -> list[RoleAssignmentWrite]:
     assignments = (
         await session.scalars(
@@ -231,7 +232,10 @@ async def _role_writes_for_user(
 
 
 async def read_user(session: AsyncSession, user: User) -> UserRead:
+    profile = await session.scalar(select(Teacher).where(Teacher.user_id == user.id))
     return UserRead(
+        teacher_number=profile.employee_number if profile else None,
+        teacher_name=profile.name if profile else None,
         id=user.id,
         username=user.username,
         is_active=user.is_active,
@@ -273,7 +277,7 @@ async def create_user(session: AsyncSession, payload: UserCreate) -> UserRead:
     return await read_user(session, user)
 
 
-async def set_user_status(session: AsyncSession, user_id: UUID, is_active: bool) -> UserRead:
+async def set_user_status(session: AsyncSession, user_id: int, is_active: bool) -> UserRead:
     user = await session.get(User, user_id)
     if user is None:
         raise APIError(status_code=404, code="user_not_found", message="用户不存在")
@@ -290,13 +294,23 @@ async def set_user_status(session: AsyncSession, user_id: UUID, is_active: bool)
 
 async def replace_user_roles(
     session: AsyncSession,
-    user_id: UUID,
+    user_id: int,
     assignments: list[RoleAssignmentWrite],
 ) -> UserRead:
     validate_role_assignments(assignments)
     user = await session.get(User, user_id)
     if user is None:
         raise APIError(status_code=404, code="user_not_found", message="用户不存在")
+    teacher = await session.scalar(select(Teacher).where(Teacher.user_id == user_id))
+    if teacher is not None and not any(
+        role.role == Role.TEACHER and role.department_id == teacher.department_id
+        for role in assignments
+    ):
+        raise APIError(
+            status_code=409,
+            code="profile_role_mismatch",
+            message="请先解除教师档案关联，再修改该教师所属的院系或角色",
+        )
     await session.execute(delete(RoleAssignment).where(RoleAssignment.user_id == user_id))
     session.add_all(
         [
@@ -315,7 +329,7 @@ async def replace_user_roles(
 
 async def reset_user_password(
     session: AsyncSession,
-    user_id: UUID,
+    user_id: int,
     temporary_password: str | None,
 ) -> str:
     user = await session.get(User, user_id)
@@ -331,3 +345,55 @@ async def reset_user_password(
     )
     await session.commit()
     return generated
+
+
+async def bind_teacher_profile(session: AsyncSession, user_id: int, number: str | None) -> UserRead:
+    """Only a matching teacher role can own a profile. Never steal an existing link."""
+    user = await session.scalar(select(User).where(User.id == user_id).with_for_update())
+    if not user:
+        raise APIError(status_code=404, code="user_not_found", message="账号不存在")
+    current = await session.scalar(select(Teacher).where(Teacher.user_id == user_id))
+    if number is None:
+        if current:
+            current.user_id = None
+            current.version += 1
+    else:
+        profile = await session.scalar(
+            select(Teacher)
+            .where(Teacher.employee_number == number.strip(), Teacher.is_active.is_(True))
+            .with_for_update()
+        )
+        if not profile:
+            raise APIError(
+                status_code=422, code="teacher_not_found", message="未找到已启用的教师，请核对工号"
+            )
+        role = await session.scalar(
+            select(RoleAssignment.id).where(
+                RoleAssignment.user_id == user_id,
+                RoleAssignment.role == Role.TEACHER,
+                RoleAssignment.department_id == profile.department_id,
+            )
+        )
+        if role is None:
+            raise APIError(
+                status_code=422,
+                code="profile_role_mismatch",
+                message="该账号需要具备同一院系的教师角色",
+            )
+        if (current and current.id != profile.id) or profile.user_id not in (None, user_id):
+            raise APIError(
+                status_code=409,
+                code="teacher_already_linked",
+                message="该工号或账号已有关联，请核对后先解除原关联",
+            )
+        if profile.user_id is None:
+            profile.user_id = user_id
+            profile.version += 1
+    try:
+        await session.commit()
+    except IntegrityError as error:
+        await session.rollback()
+        raise APIError(
+            status_code=409, code="teacher_already_linked", message="关联已变化，请刷新后重试"
+        ) from error
+    return await read_user(session, user)

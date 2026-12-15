@@ -1,11 +1,10 @@
-import uuid
 from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import JSON, BigInteger, DateTime, Enum, ForeignKey, Integer, String, Uuid
+from sqlalchemy import JSON, BigInteger, DateTime, Enum, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
-from defense_grouping.db.base import Base, UUIDTimestampMixin, VersionMixin
+from defense_grouping.db.base import Base, NumberedRecord, VersionMixin
 
 
 class ApprovalStatus(StrEnum):
@@ -23,38 +22,38 @@ class ImportStatus(StrEnum):
     FAILED = "failed"
 
 
-class ConstraintException(UUIDTimestampMixin, VersionMixin, Base):
+class ConstraintException(NumberedRecord, VersionMixin, Base):
     __tablename__ = "constraint_exceptions"
 
-    activity_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    activity_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("defense_activities.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
     constraint_code: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
     subject_type: Mapped[str] = mapped_column(String(40), nullable=False)
-    teacher_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid(as_uuid=True),
+    teacher_id: Mapped[int | None] = mapped_column(
+        Integer,
         ForeignKey("teachers.id", ondelete="RESTRICT"),
     )
-    student_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid(as_uuid=True),
+    student_id: Mapped[int | None] = mapped_column(
+        Integer,
         ForeignKey("students.id", ondelete="RESTRICT"),
     )
-    person_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True))
-    slot_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid(as_uuid=True),
+    person_id: Mapped[int | None] = mapped_column(Integer)
+    slot_id: Mapped[int | None] = mapped_column(
+        Integer,
         ForeignKey("defense_slots.id", ondelete="RESTRICT"),
     )
     reason: Mapped[str] = mapped_column(String(1000), nullable=False)
-    requester_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    requester_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("users.id", ondelete="RESTRICT"),
         nullable=False,
     )
-    approver_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid(as_uuid=True),
+    approver_id: Mapped[int | None] = mapped_column(
+        Integer,
         ForeignKey("users.id", ondelete="RESTRICT"),
     )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -72,11 +71,11 @@ class ConstraintException(UUIDTimestampMixin, VersionMixin, Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-class ImportBatch(UUIDTimestampMixin, VersionMixin, Base):
+class ImportBatch(NumberedRecord, VersionMixin, Base):
     __tablename__ = "import_batches"
 
-    department_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    department_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("departments.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
@@ -96,8 +95,8 @@ class ImportBatch(UUIDTimestampMixin, VersionMixin, Base):
     original_name: Mapped[str] = mapped_column(String(255), nullable=False)
     stored_path: Mapped[str] = mapped_column(String(1000), nullable=False)
     file_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    uploader_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
+    uploader_id: Mapped[int] = mapped_column(
+        Integer,
         ForeignKey("users.id", ondelete="RESTRICT"),
         nullable=False,
     )
@@ -105,24 +104,24 @@ class ImportBatch(UUIDTimestampMixin, VersionMixin, Base):
     create_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     update_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     unchanged_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    confirmed_by_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid(as_uuid=True),
+    confirmed_by_id: Mapped[int | None] = mapped_column(
+        Integer,
         ForeignKey("users.id", ondelete="RESTRICT"),
     )
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-class AuditLog(UUIDTimestampMixin, Base):
+class AuditLog(NumberedRecord, Base):
     __tablename__ = "audit_logs"
 
-    actor_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid(as_uuid=True),
+    actor_id: Mapped[int | None] = mapped_column(
+        Integer,
         ForeignKey("users.id", ondelete="SET NULL"),
         index=True,
     )
     action: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     object_type: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
-    object_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), index=True)
+    object_id: Mapped[int | None] = mapped_column(Integer, index=True)
     request_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     before_summary: Mapped[dict[str, object] | None] = mapped_column(JSON)
     after_summary: Mapped[dict[str, object] | None] = mapped_column(JSON)

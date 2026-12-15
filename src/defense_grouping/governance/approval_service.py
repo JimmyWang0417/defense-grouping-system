@@ -1,5 +1,4 @@
 from datetime import UTC, datetime
-from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,7 +18,7 @@ from defense_grouping.models.master import Student, Teacher
 async def get_exception_scoped(
     session: AsyncSession,
     principal: Principal,
-    exception_id: UUID,
+    exception_id: int,
 ) -> ConstraintException:
     exception = await session.get(ConstraintException, exception_id)
     if exception is None:
@@ -34,7 +33,7 @@ async def get_exception_scoped(
 async def _validate_subjects(
     session: AsyncSession,
     payload: ExceptionRequest,
-    department_id: UUID,
+    department_id: int,
 ) -> None:
     if payload.teacher_id is not None:
         teacher = await session.get(Teacher, payload.teacher_id)
@@ -124,10 +123,10 @@ async def request_exception(
     return exception
 
 
-async def _can_approve(
+async def can_approve_exceptions(
     session: AsyncSession,
     principal: Principal,
-    department_id: UUID,
+    department_id: int,
 ) -> bool:
     if Role.SYSTEM_ADMIN in principal.roles:
         return True
@@ -165,7 +164,7 @@ async def decide_exception(
     activity = await session.get(DefenseActivity, exception.activity_id)
     if activity is None:
         raise APIError(status_code=404, code="activity_not_found", message="答辩活动不存在")
-    if not await _can_approve(session, principal, activity.department_id):
+    if not await can_approve_exceptions(session, principal, activity.department_id):
         raise APIError(
             status_code=403, code="approval_forbidden", message="当前账号没有例外审批权限"
         )
@@ -195,10 +194,23 @@ async def revoke_exception(
     exception: ConstraintException,
     request_id: str,
 ) -> ConstraintException:
-    if exception.status != ApprovalStatus.APPROVED:
+    previous = exception.status
+    if previous not in {ApprovalStatus.PENDING, ApprovalStatus.APPROVED}:
         raise APIError(
-            status_code=409, code="invalid_exception_transition", message="只有已批准例外可撤销"
+            status_code=409, code="invalid_exception_transition", message="该申请已经结束，无法撤销"
         )
+    if exception.requester_id != principal.user_id:
+        activity = await session.get(DefenseActivity, exception.activity_id)
+        if (
+            previous == ApprovalStatus.PENDING
+            or not activity
+            or not await can_approve_exceptions(session, principal, activity.department_id)
+        ):
+            raise APIError(
+                status_code=403,
+                code="revocation_forbidden",
+                message="待审申请仅限本人撤回，已批准的例外须由申请人或有审批权限的教务撤销",
+            )
     exception.status = ApprovalStatus.REVOKED
     exception.revoked_at = datetime.now(UTC)
     exception.version += 1
@@ -209,7 +221,7 @@ async def revoke_exception(
         object_type="constraint_exception",
         object_id=exception.id,
         request_id=request_id,
-        before_summary={"status": ApprovalStatus.APPROVED.value},
+        before_summary={"status": previous.value},
         after_summary={"status": ApprovalStatus.REVOKED.value},
     )
     await session.commit()

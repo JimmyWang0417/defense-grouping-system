@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any, ClassVar
 
 import flet as ft
 
 from defense_grouping.client.api_client import ApiClient, ApiError
+from defense_grouping.client.components.lookup import Row, all_records, set_options
 from defense_grouping.client.components.view_state import (
+    FormControl,
     ViewFeedback,
     bind_api_error,
     parse_float,
@@ -15,6 +19,17 @@ from defense_grouping.client.components.view_state import (
     update_control,
 )
 from defense_grouping.client.session import SessionState
+from defense_grouping.client.theme import MUTED, PRIMARY, TINT, WHITE, panel
+from defense_grouping.client.views.activity_resources import ActivityResourcesView, read_slot
+
+BEIJING = timezone(timedelta(hours=8))
+CreatedHandler = Callable[[int, float], Awaitable[None]]
+
+
+def current_year() -> str:
+    today = datetime.now(BEIJING).date()
+    start = today.year if today.month >= 8 else today.year - 1
+    return f"{start}-{start + 1}"
 
 
 @dataclass
@@ -23,8 +38,8 @@ class ActivityWizardState:
     current_step: int = 0
     values: dict[str, Any] = field(
         default_factory=lambda: {
-            "academic_year": "2026-2027",
-            "semester": "秋",
+            "academic_year": current_year(),
+            "semester": "春" if 2 <= datetime.now(BEIJING).date().month < 8 else "秋",
             "students_per_group": 25,
             "teachers_per_group": 3,
             "chair_min_title_rank": 4,
@@ -115,7 +130,7 @@ class ActivityWizardWorkflow:
             f"/api/v1/activities/{activity_id}/rules",
             json={key: values[key] for key in rule_keys},
         )
-        await self.client.request(
+        await self.client.request_list(
             "PUT",
             f"/api/v1/activities/{activity_id}/rooms",
             json={"room_ids": values.get("room_ids", [])},
@@ -147,16 +162,38 @@ class ActivityWizardView:
         "exception_use_weight": "使用例外惩罚权重",
     }
 
-    def __init__(self, page: ft.Page, client: ApiClient, session: SessionState) -> None:
+    def __init__(
+        self,
+        page: ft.Page,
+        client: ApiClient,
+        session: SessionState,
+        *,
+        on_created: CreatedHandler | None = None,
+    ) -> None:
         self.page = page
+        self.on_created = on_created
+        self.complete = False
+        self.submitting = False
+        self.rooms: list[Row] = []
+        self.terms: list[Row] = []
         self.client = client
         self.session = session
         self.workflow = ActivityWizardWorkflow(client)
         self.state = ActivityWizardState()
         self.feedback = ViewFeedback(key="activity.feedback")
         self.step_title = ft.Text(size=20, weight=ft.FontWeight.BOLD, key="activity.step")
-        self.step_host = ft.Column(key="activity.step_content")
-        self.department_id = ft.TextField(label="院系编号", key="activity.department_id")
+        self.step_host = ft.Column(
+            key="activity.step_content", horizontal_alignment=ft.CrossAxisAlignment.STRETCH
+        )
+        self.department_id = ft.Dropdown(
+            width=980,
+            expanded_insets=ft.Padding.all(0),
+            label="所属院系",
+            key="activity.department_id",
+            on_select=self.change_department,
+            menu_height=300,
+            hint_text="请选择院系",
+        )
         self.name = ft.TextField(label="活动名称", key="activity.name")
         self.academic_year = ft.TextField(
             label="学年", value=str(self.state.values["academic_year"]), key="activity.year"
@@ -164,12 +201,20 @@ class ActivityWizardView:
         self.semester = ft.TextField(
             label="学期", value=str(self.state.values["semester"]), key="activity.semester"
         )
-        self.academic_term_id = ft.TextField(label="学期编号（可空）", key="activity.term_id")
+        self.academic_term_id = ft.Dropdown(
+            width=980,
+            expanded_insets=ft.Padding.all(0),
+            label="关联学期（可选）",
+            key="activity.term_id",
+            menu_height=300,
+        )
+        self.steps = ft.Row(wrap=True, spacing=8)
         self.rule_fields = {
             name: ft.TextField(
                 label=self.RULE_LABELS[name],
                 value=str(self.state.values[name]),
                 key=f"activity.rule.{name}",
+                col={"xs": 12, "md": 6, "lg": 4},
             )
             for name in self.RULE_FIELDS
         }
@@ -195,48 +240,125 @@ class ActivityWizardView:
             key="activity.previous",
             on_click=self.previous,
         )
-        self.next_button = ft.Button(
+        self.next_button = ft.FilledButton(
             "下一步",
             icon=ft.Icons.ARROW_FORWARD,
             key="activity.next",
             on_click=self.next,
         )
-        self.submit_button = ft.Button(
+        self.submit_button = ft.FilledButton(
             "完成配置",
             icon=ft.Icons.CHECK,
             key="activity.submit",
             on_click=self.submit,
         )
-        self.root = ft.Column(
+        for control in (
+            self.department_id,
+            self.name,
+            self.seed,
+            self.time_limit,
+        ):
+            control.col = {"xs": 12, "md": 6}
+        for control in (self.academic_year, self.semester, self.academic_term_id):
+            control.col = {"xs": 12, "md": 4}
+        for field_control in (self.slot_date, self.slot_start, self.slot_end, self.slot_max_groups):
+            field_control.col = {"xs": 12, "sm": 6, "lg": 3}
+        self.manage = ft.Button(
+            "维护当前活动",
+            icon=ft.Icons.EDIT_CALENDAR,
+            key="activity.manage",
+            visible=bool(session.selected_activity_id),
+            on_click=self.open_resources,
+        )
+        self.creation = ft.Column(
             controls=[
-                ft.Text("答辩活动向导", size=28, weight=ft.FontWeight.BOLD),
-                ft.Text(" → ".join(self.state.step_titles)),
-                self.feedback.control,
-                self.step_title,
-                self.step_host,
                 ft.Row(
-                    controls=[self.previous_button, self.next_button, self.submit_button],
+                    [
+                        ft.Text("新建答辩活动", size=26, weight=ft.FontWeight.BOLD),
+                        self.manage,
+                    ],
                     wrap=True,
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                ),
+                ft.Text("先配置答辩规则与资源，完成后进入自动排组。", color=MUTED),
+                panel(
+                    self.steps,
+                    ft.Divider(),
+                    self.feedback.control,
+                    self.step_title,
+                    self.step_host,
+                    ft.Row([self.previous_button, self.next_button, self.submit_button], wrap=True),
                 ),
             ],
-            scroll=ft.ScrollMode.AUTO,
+            spacing=15,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+            key="activity.create",
+        )
+        self.resources = ActivityResourcesView(page, client, session, self.close_resources)
+        self.root = ft.Column(
+            [self.creation, self.resources.root],
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             key="activity.root",
         )
         self._render_step()
 
+    async def open_resources(self) -> None:
+        if self.submitting or not self.session.selected_activity_id:
+            return
+        self.creation.visible = False
+        self.resources.root.visible = True
+        update_control(self.root)
+        await self.resources.load()
+
+    def close_resources(self) -> None:
+        if self.resources.busy:
+            return
+        self.creation.visible = True
+        self.resources.root.visible = False
+        update_control(self.root)
+
     def _render_step(self) -> None:
         step = self.state.current_step
-        self.step_title.value = f"第 {step + 1} 步：{self.state.step_titles[step]}"
+        self.step_title.value = self.state.step_titles[step]
+        self.steps.controls = [
+            ft.Container(
+                ft.Text(
+                    f"{index + 1}   {label}",
+                    size=14,
+                    weight=ft.FontWeight.W_600,
+                    color=WHITE if index == step else PRIMARY if index < step else MUTED,
+                ),
+                bgcolor=PRIMARY if index == step else TINT if index < step else "#F2F4F7",
+                padding=ft.Padding.symmetric(horizontal=14, vertical=9),
+                border_radius=9,
+            )
+            for index, label in enumerate(self.state.step_titles)
+        ]
         if step == 0:
             controls: list[ft.Control] = [
-                self.department_id,
-                self.name,
-                self.academic_year,
-                self.semester,
-                self.academic_term_id,
+                ft.ResponsiveRow(
+                    [
+                        self.department_id,
+                        self.name,
+                        self.academic_year,
+                        self.semester,
+                        self.academic_term_id,
+                    ],
+                    run_spacing=14,
+                ),
             ]
         elif step == 1:
-            controls = list(self.rule_fields.values())
+            fields: list[ft.Control] = list(self.rule_fields.values())
+            controls = [
+                ft.ResponsiveRow(fields[:4], run_spacing=14),
+                ft.ExpansionTile(
+                    title=ft.Text("高级选项 · 优化权重"),
+                    maintain_state=True,
+                    controls=[
+                        ft.ResponsiveRow(fields[4:], run_spacing=14, margin=ft.Margin.only(top=8))
+                    ],
+                ),
+            ]
         elif step == 2:
             controls = [
                 ft.ResponsiveRow(
@@ -247,13 +369,29 @@ class ActivityWizardView:
                         self.slot_max_groups,
                     ]
                 ),
-                ft.Button("添加时段", icon=ft.Icons.ADD, on_click=self.add_slot),
+                ft.Row([ft.Button("添加时段", icon=ft.Icons.ADD, on_click=self.add_slot)]),
                 self.slot_list,
             ]
         elif step == 3:
             controls = [ft.Text("勾选本次活动可使用的教室"), self.room_list]
         else:
-            controls = [self.seed, self.time_limit]
+            values = self.state.values
+            controls = [
+                ft.Text(
+                    f"{values.get('name', '')}   ·   {len(values['slots'])} 个时段   ·   {len(values['room_ids'])} 间教室",
+                    weight=ft.FontWeight.W_600,
+                ),
+                ft.Text(
+                    f"每组至多 {values['students_per_group']} 名学生，安排 {values['teachers_per_group']} 位评委。",
+                    color=MUTED,
+                ),
+                ft.ResponsiveRow([self.seed, self.time_limit], run_spacing=14),
+                ft.Text(
+                    "使用相同随机种子可复现实验结果。提交后可在自动排组页继续调整参数。",
+                    color=MUTED,
+                    size=13,
+                ),
+            ]
         self.step_host.controls = controls
         self.previous_button.disabled = step == 0
         self.next_button.visible = step < len(self.state.step_titles) - 1
@@ -261,21 +399,38 @@ class ActivityWizardView:
 
     def _sync_current_step(self) -> bool:
         step = self.state.current_step
+        self.state.field_errors = {}
+        self.feedback.clear()
         if step == 0:
+            self.department_id.error_text = None
+            self.name.error = self.academic_year.error = self.semester.error = None
+            if not self.academic_year.value.strip() or not self.semester.value.strip():
+                self.feedback.show("请填写学年和学期。", error=True)
+                return False
             self.state.values.update(
                 {
-                    "department_id": self.department_id.value.strip(),
+                    "department_id": (self.department_id.value or "").strip(),
                     "name": self.name.value.strip(),
                     "academic_year": self.academic_year.value.strip(),
                     "semester": self.semester.value.strip(),
-                    "academic_term_id": self.academic_term_id.value.strip() or None,
+                    "academic_term_id": (self.academic_term_id.value or "").strip() or None,
                 }
             )
         elif step == 1:
             valid = True
             for name, control in self.rule_fields.items():
                 value = parse_int(control, self.RULE_LABELS[name])
-                if value is None:
+                minimum, maximum = {
+                    "students_per_group": (1, 100),
+                    "teachers_per_group": (1, 20),
+                    "chair_min_title_rank": (1, 10),
+                    "teacher_workload_limit": (1, 100),
+                }.get(name, (0, 1000))
+                if value is None or not minimum <= value <= maximum:
+                    control.error = f"请输入 {minimum} 至 {maximum} 的整数"
+                    self.feedback.show(
+                        f"{self.RULE_LABELS[name]}应在 {minimum} 至 {maximum} 之间。", error=True
+                    )
                     valid = False
                 else:
                     self.state.values[name] = value
@@ -284,7 +439,11 @@ class ActivityWizardView:
         elif step == 4:
             seed = parse_int(self.seed, "随机种子")
             limit = parse_float(self.time_limit, "求解时限")
-            if seed is None or limit is None:
+            if seed is None or not 0 <= seed <= 2_147_483_647:
+                self.seed.error = "随机种子应为 0 至 2147483647 的整数"
+                return False
+            if limit is None or not 0 < limit <= 600:
+                self.time_limit.error = "求解时限应大于 0 且不超过 600 秒"
                 return False
             self.state.values["seed"] = seed
             self.state.values["time_limit_seconds"] = limit
@@ -303,6 +462,8 @@ class ActivityWizardView:
             control = controls.get(name)
             if isinstance(control, ft.TextField):
                 control.error = message
+            elif isinstance(control, ft.Dropdown):
+                control.error_text = message
             else:
                 self.feedback.show(message, error=True)
 
@@ -316,61 +477,88 @@ class ActivityWizardView:
         update_control(self.root)
 
     def previous(self) -> None:
+        self.feedback.clear()
         self.state.previous_step()
         self._render_step()
         update_control(self.root)
 
     def add_slot(self) -> None:
-        max_groups = parse_int(self.slot_max_groups, "最多答辩组数")
-        if not all((self.slot_date.value, self.slot_start.value, self.slot_end.value)):
-            self.feedback.show("请完整填写日期、开始时间和结束时间", error=True)
-            update_control(self.root)
-            return
-        if max_groups is None:
-            update_control(self.root)
-            return
-        slot = {
-            "date": self.slot_date.value.strip(),
-            "start_time": self.slot_start.value.strip(),
-            "end_time": self.slot_end.value.strip(),
-            "max_groups": max_groups,
-        }
         slots = self.state.values["slots"]
-        if isinstance(slots, list):
-            slots.append(slot)
-        self.slot_list.controls = [
-            ft.Text(
-                f"{index}. {item['date']} {item['start_time']}-{item['end_time']}，"
-                f"最多 {item['max_groups']} 组"
-            )
-            for index, item in enumerate(slots, start=1)
-        ]
+        payload = read_slot(
+            self.slot_date,
+            self.slot_start,
+            self.slot_end,
+            self.slot_max_groups,
+            self.feedback,
+            slots,
+        )
+        if payload:
+            slots.append(payload)
+            slots.sort(key=lambda slot: (slot["date"], slot["start_time"]))
+            self._render_slots()
+            self.slot_start.value = payload["end_time"]
+            self.slot_end.value = ""
+        update_control(self.root)
+
+    def _remove_handler(self, index: int) -> Callable[[], None]:
+        return lambda: self.remove_slot(index)
+
+    def remove_slot(self, index: int) -> None:
+        del self.state.values["slots"][index]
+        self._render_slots()
         self.feedback.clear()
         update_control(self.root)
 
+    def _render_slots(self) -> None:
+        self.slot_list.controls = [
+            ft.Row(
+                [
+                    ft.Text(
+                        f"{item['date']}   {item['start_time']}–{item['end_time']}   ·   最多 {item['max_groups']} 组",
+                        expand=True,
+                    ),
+                    ft.IconButton(
+                        icon=ft.Icons.DELETE_OUTLINE,
+                        tooltip="移除此时段",
+                        on_click=self._remove_handler(index),
+                    ),
+                ]
+            )
+            for index, item in enumerate(self.state.values["slots"])
+        ]
+
     async def load_rooms(self) -> None:
         try:
-            result = await self.client.request(
-                "GET", "/api/v1/rooms", params={"page": 1, "page_size": 100}
-            )
-            rooms = result.get("items", [])
-            if not isinstance(rooms, list):
-                rooms = []
+            departments = await all_records(self.client, "departments")
+            self.terms = await all_records(self.client, "terms")
+            self.rooms = await all_records(self.client, "rooms")
         except ApiError as error:
             bind_api_error(error, {}, self.feedback)
-            rooms = []
+        else:
+            set_options(self.department_id, departments, auto_select=True)
+            if not self.department_id.options:
+                self.feedback.show("没有可用院系，请先联系系统管理员。", error=True)
+            self.change_department()
+        update_control(self.root)
+
+    def change_department(self) -> None:
+        department = self.department_id.value or ""
+        self.department_id.error_text = None
+        set_options(self.academic_term_id, self.terms, department=department, optional=True)
+        rooms = [room for room in self.rooms if room["department_id"] == department]
+        available_ids = {room["id"] for room in rooms}
+        self.state.values["room_ids"] = [
+            uid for uid in self.state.values["room_ids"] if uid in available_ids
+        ]
         self.room_list.controls = [
             ft.Checkbox(
-                label=(
-                    f"{room.get('campus', '')} {room.get('building', '')} "
-                    f"{room.get('name', '')}（容量 {room.get('capacity', '-')}）"
-                ),
-                key=f"activity.room.{room.get('id')}",
-                on_change=self._room_handler(str(room.get("id"))),
+                label=f"{room['campus']} · {room['building']} {room['name']} （{room['capacity']} 人）",
+                key=f"activity.room.{room['id']}",
+                value=room["id"] in self.state.values["room_ids"],
+                on_change=self._room_handler(str(room["id"])),
             )
             for room in rooms
-            if isinstance(room, dict) and room.get("id")
-        ] or [ft.Text("暂无可用教室，请先在基础数据中添加教室")]
+        ] or [ft.Text("此院系暂无可用教室，请先在基础数据中添加。", color=MUTED)]
         update_control(self.root)
 
     def _room_handler(self, room_id: str) -> Any:
@@ -390,6 +578,8 @@ class ActivityWizardView:
         for name, control in self.rule_fields.items():
             control.value = str(self.state.values[name])
         self.department_id.value = str(self.state.values.get("department_id", ""))
+        self.academic_term_id.value = self.state.values.get("academic_term_id")
+        self._render_slots()
         self.name.value = str(self.state.values.get("name", ""))
         self.academic_year.value = str(self.state.values.get("academic_year", ""))
         self.semester.value = str(self.state.values.get("semester", ""))
@@ -397,31 +587,47 @@ class ActivityWizardView:
         self.time_limit.value = str(self.state.values.get("time_limit_seconds", ""))
 
     async def submit(self) -> None:
+        if self.complete or self.submitting or self.state.current_step != 4:
+            return
         if not self._sync_current_step():
             self._show_state_errors()
             update_control(self.root)
             return
+        self.submitting = True
         set_busy((self.previous_button, self.next_button, self.submit_button), True)
         self.feedback.clear()
         update_control(self.root)
         try:
             activity = await self.workflow.submit(self.state.values)
         except ApiError as error:
-            fields = {
+            fields: dict[str, FormControl] = {
                 "department_id": self.department_id,
                 "name": self.name,
                 **self.rule_fields,
             }
             bind_api_error(error, fields, self.feedback)
         else:
+            self.complete = True
             self.session.selected_activity_id = str(activity["id"])
+            self.manage.visible = True
             self.feedback.show(f"活动“{activity.get('name', self.name.value)}”已创建并完成配置")
+            if self.on_created is not None:
+                await self.on_created(
+                    self.state.values["seed"], self.state.values["time_limit_seconds"]
+                )
         finally:
-            set_busy((self.previous_button, self.next_button, self.submit_button), False)
+            self.submitting = False
+            set_busy((self.previous_button, self.next_button, self.submit_button), self.complete)
             update_control(self.root)
 
 
-def activity_wizard_view(page: ft.Page, client: ApiClient, session: SessionState) -> ft.Control:
-    view = ActivityWizardView(page, client, session)
+def activity_wizard_view(
+    page: ft.Page,
+    client: ApiClient,
+    session: SessionState,
+    *,
+    on_created: CreatedHandler | None = None,
+) -> ft.Control:
+    view = ActivityWizardView(page, client, session, on_created=on_created)
     page.run_task(view.load_rooms)
     return view.root

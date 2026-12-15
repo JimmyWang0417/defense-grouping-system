@@ -37,6 +37,7 @@ def test_initial_migration_creates_required_tables(tmp_path: Path) -> None:
         "student_assignments",
         "constraint_exceptions",
         "teacher_confirmations",
+        "reschedule_requests",
         "import_batches",
         "audit_logs",
         "refresh_tokens",

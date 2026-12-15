@@ -165,6 +165,7 @@ class DirtyFormRouteGuard:
         self.page.show_dialog(
             ft.AlertDialog(
                 modal=True,
+                scrollable=True,
                 title="放弃未保存更改？",
                 content=ft.Text("当前表单尚未保存，离开后将无法恢复。"),
                 actions=[

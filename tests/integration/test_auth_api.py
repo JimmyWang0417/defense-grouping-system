@@ -2,7 +2,6 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-from uuid import UUID
 
 import httpx2
 import pytest
@@ -24,8 +23,8 @@ NEW_PASSWORD = "New Admin Password 2026"
 @dataclass(frozen=True)
 class AuthHarness:
     client: httpx2.AsyncClient
-    department_id: UUID
-    other_department_id: UUID
+    department_id: int
+    other_department_id: int
 
     async def login(self, username: str, password: str = PASSWORD) -> dict[str, object]:
         response = await self.client.post(
@@ -41,7 +40,7 @@ async def add_user(
     *,
     username: str,
     role: Role,
-    department_id: UUID | None,
+    department_id: int | None,
     must_change_password: bool = False,
 ) -> User:
     user = User(

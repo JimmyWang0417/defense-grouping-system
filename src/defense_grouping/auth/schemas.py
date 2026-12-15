@@ -1,7 +1,6 @@
-from uuid import UUID
-
 from pydantic import BaseModel, Field
 
+from defense_grouping.db.types import RecordID
 from defense_grouping.models.identity import Role
 
 
@@ -34,16 +33,16 @@ class TokenPair(BaseModel):
 
 
 class CurrentUserResponse(BaseModel):
-    id: UUID
+    id: RecordID
     username: str
     roles: list[Role]
-    department_ids: list[UUID]
+    department_ids: list[RecordID]
     must_change_password: bool
 
 
 class RoleAssignmentWrite(BaseModel):
     role: Role
-    department_id: UUID | None = None
+    department_id: RecordID | None = None
     can_approve_exceptions: bool = False
 
 
@@ -61,8 +60,14 @@ class UserRolesWrite(BaseModel):
     roles: list[RoleAssignmentWrite] = Field(min_length=1)
 
 
+class TeacherProfileWrite(BaseModel):
+    employee_number: str | None = Field(min_length=1, max_length=40)
+
+
 class UserRead(BaseModel):
-    id: UUID
+    teacher_number: str | None = None
+    teacher_name: str | None = None
+    id: RecordID
     username: str
     is_active: bool
     must_change_password: bool

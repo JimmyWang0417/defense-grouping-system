@@ -5,7 +5,6 @@ import multiprocessing
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from datetime import UTC, datetime
-from uuid import UUID
 
 from sqlalchemy import select, update
 
@@ -40,7 +39,7 @@ class TaskExecutor:
             mp_context=multiprocessing.get_context("spawn"),
         )
         self._worker = worker
-        self._tasks: dict[UUID, asyncio.Task[None]] = {}
+        self._tasks: dict[int, asyncio.Task[None]] = {}
         self._closed = False
 
     async def recover_interrupted_jobs(self) -> int:
@@ -69,7 +68,7 @@ class TaskExecutor:
             await session.commit()
             return len(running_ids)
 
-    def submit(self, job_id: UUID, payload: SchedulingInput) -> None:
+    def submit(self, job_id: int, payload: SchedulingInput) -> None:
         if self._closed:
             raise RuntimeError("task executor is closed")
         existing = self._tasks.get(job_id)
@@ -80,12 +79,12 @@ class TaskExecutor:
             name=f"schedule-job-{job_id}",
         )
 
-    def cancel(self, job_id: UUID) -> None:
+    def cancel(self, job_id: int) -> None:
         task = self._tasks.get(job_id)
         if task is not None and not task.done():
             task.cancel()
 
-    async def _execute(self, job_id: UUID, payload: SchedulingInput) -> None:
+    async def _execute(self, job_id: int, payload: SchedulingInput) -> None:
         try:
             await asyncio.sleep(0)
             async with self._database.session() as session:
@@ -117,7 +116,7 @@ class TaskExecutor:
         finally:
             self._tasks.pop(job_id, None)
 
-    async def _mark_failed(self, job_id: UUID, exc: Exception) -> None:
+    async def _mark_failed(self, job_id: int, exc: Exception) -> None:
         async with self._database.session() as session:
             job = await session.get(ScheduleJob, job_id)
             if job is None or job.status == JobStatus.CANCELLED:
